@@ -18,30 +18,37 @@ trap 'rm -rf "$tmp"' EXIT
 
 # The installed copy keeps its own .git so updates are small; clone or fetch that, and fall back to a fresh clone.
 dest="${WALLFORGE_PREFIX:-$HOME/.local/opt/wallforge}"
+while [ "$dest" != / ] && [ "${dest%/}" != "$dest" ]; do dest="${dest%/}"; done  # the backup is a sibling folder
+
+# True only when everything committed or edited in the copy at $1 is also upstream (in FETCH_HEAD). Anything that
+# cannot be checked counts as local work, so the copy is kept.
+upstream_only() {
+  local refs=(--branches)
+  [ -z "$(git -C "$1" status --porcelain --untracked-files=no 2>/dev/null)" ] || return 1
+  git -C "$1" rev-parse -q --verify FETCH_HEAD >/dev/null || return 1
+  ! git -C "$1" rev-parse -q --verify refs/stash >/dev/null || return 1
+  ! git -C "$1" rev-parse -q --verify HEAD >/dev/null || refs+=(HEAD)
+  [ -z "$(git -C "$1" rev-list -n 1 "${refs[@]}" --not FETCH_HEAD 2>&1)" ]
+}
+
 if [ -d "$dest/.git" ]; then
   echo "Updating $dest..."
   git -C "$dest" remote set-url origin "$REPO"
   if ! git -C "$dest" fetch -q origin "$REF" || ! git -C "$dest" merge -q --ff-only FETCH_HEAD; then
     echo "Fast-forward failed; downloading a fresh copy instead."
     git clone -q --depth 1 --branch "$REF" "$REPO" "$tmp/src"
-    # Edited files or commits that are not upstream are moved aside, never deleted.
-    local_work=""
-    if [ -n "$(git -C "$dest" status --porcelain --untracked-files=no 2>/dev/null)" ]; then
-      local_work=1
-    elif git -C "$dest" rev-parse -q --verify HEAD >/dev/null && git -C "$dest" rev-parse -q --verify FETCH_HEAD >/dev/null \
-        && [ -n "$(git -C "$dest" rev-list -n 1 HEAD --not FETCH_HEAD)" ]; then
-      local_work=1
-    fi
-    old="$dest.backup-$(date +%Y%m%d-%H%M%S)"
+    stamp="$(date +%Y%m%d-%H%M%S)"; old="$dest.backup-$stamp"; n=1
+    while [ -e "$old" ]; do n=$((n + 1)); old="$dest.backup-$stamp-$n"; done
     mv "$dest" "$old"
     if ! mv "$tmp/src" "$dest"; then
       mv "$old" "$dest"
       echo "update.sh: could not replace $dest; it is unchanged." >&2; exit 1
     fi
-    if [ -n "$local_work" ]; then
-      echo "Your local changes are kept in $old"
-    else
+    # Classify the moved copy itself, so what is checked is exactly what would be deleted.
+    if upstream_only "$old"; then
       rm -rf "$old"
+    else
+      echo "Your local changes are kept in $old"
     fi
   fi
 else

@@ -81,6 +81,57 @@ class UpdateTests(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(self.git("log", "-1", "--format=%s", cwd=self.dest).strip(), "v1 rewritten")
 
+    def block_fast_forward(self):
+        """An untracked file at a path the release adds: the merge refuses, the tracked tree stays clean."""
+        (self.upstream / "new.txt").write_text("upstream\n")
+        self.commit(self.upstream, "adds new.txt")
+        (self.dest / "new.txt").write_text("mine, untracked\n")
+
+    def test_commit_on_another_branch_is_kept(self):
+        self.git("switch", "-q", "-c", "topic", cwd=self.dest)
+        (self.dest / "topic.txt").write_text("work\n")
+        self.commit(self.dest, "topic work")
+        self.git("switch", "-q", "main", cwd=self.dest)
+        self.block_fast_forward()
+        r = self.update()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        [backup] = self.backups()
+        self.assertIn("topic work", self.git("log", "topic", "--format=%s", cwd=backup))
+
+    def test_stash_is_kept(self):
+        (self.dest / "app.txt").write_text("stashed\n")
+        self.git("stash", "-q", cwd=self.dest)
+        self.block_fast_forward()
+        r = self.update()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        [backup] = self.backups()
+        self.assertTrue(self.git("stash", "list", cwd=backup).strip())
+
+    def test_failed_fetch_keeps_the_backup(self):
+        (self.dest / "mine.txt").write_text("work\n")
+        self.commit(self.dest, "local work")
+        (self.dest / ".git" / "FETCH_HEAD").mkdir()  # fetch cannot record what it fetched
+        r = self.update()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        [backup] = self.backups()
+        self.assertTrue((backup / "mine.txt").is_file())
+
+    def test_prefix_with_trailing_slash(self):
+        (self.dest / "app.txt").write_text("my fix\n")
+        self.release()
+        env = {**self.env, "WALLFORGE_REPO": self.upstream.as_uri(), "WALLFORGE_PREFIX": f"{self.dest}/"}
+        r = subprocess.run(["bash", str(UPDATE)], env=env, capture_output=True, text=True, timeout=60)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual((self.dest / "app.txt").read_text(), "v2\n")
+        self.assertEqual(len(self.backups()), 1)
+
+    def test_two_fallbacks_in_the_same_second_get_separate_backups(self):
+        for text in ("first\n", "second\n"):
+            (self.dest / "app.txt").write_text(text)
+            self.release(f"{text.strip()} release\n")
+            self.assertEqual(self.update().returncode, 0)
+        self.assertEqual(sorted((b / "app.txt").read_text() for b in self.backups()), ["first\n", "second\n"])
+
     def test_unreachable_upstream_leaves_the_install_alone(self):
         (self.dest / "app.txt").write_text("my fix\n")
         env = {**self.env, "WALLFORGE_REPO": (self.root / "missing").as_uri(), "WALLFORGE_PREFIX": str(self.dest)}
