@@ -117,6 +117,18 @@ class LocalImportTest(Base):
             self.assertEqual(json.loads((d / "project.json").read_text())["preview"], "preview.jpg")
             thumb.assert_called_once_with(d)
 
+    def test_lively_shipped_preview_file_is_used_without_thumbnail_field(self):
+        for kind, name in (("web", "page.html"), ("video", "clip.mp4")):
+            with self.subTest(kind=kind):
+                z = self.zip(f"p-{kind}.zip", {"LivelyInfo.json": json.dumps({"Type": kind, "FileName": name}),
+                                               name: b"x", "preview.jpg": b"shipped"})
+                with mock.patch.object(importer, "_web_thumb") as web, mock.patch.object(importer, "_thumb") as thumb:
+                    d = importer.import_path(z)
+                web.assert_not_called()
+                thumb.assert_not_called()
+                self.assertEqual(json.loads((d / "project.json").read_text())["preview"], "preview.jpg")
+                self.assertEqual((d / "preview.jpg").read_bytes(), b"shipped")
+
     def test_lively_existing_thumbnail_preserved(self):
         z = self.zip("existing.zip", {"LivelyInfo.json": json.dumps(
             {"Type": "web", "FileName": "page.html", "Thumbnail": "thumb.png"}),

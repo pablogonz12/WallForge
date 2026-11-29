@@ -285,7 +285,10 @@ def import_lively(path: Path) -> Path:
                 proj["file"] = "index.html"
             if not proj.get("preview") or not (d / proj["preview"]).is_file():
                 proj.pop("preview", None)
-                if proj["lively_type"] in ("video", "gif"):
+                shipped = next((p.name for p in sorted(d.glob("preview.*")) if p.is_file() and not p.is_symlink()), None)
+                if shipped:  # a package can ship preview.* without naming it in Thumbnail; never overwrite it
+                    proj["preview"] = shipped
+                elif proj["lively_type"] in ("video", "gif"):
                     p = _thumb(d / proj["file"], d / "preview.jpg")
                     if p:
                         proj["preview"] = p

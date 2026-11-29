@@ -1559,6 +1559,12 @@ class Window(Adw.ApplicationWindow):
         dlg.open_multiple(self, None, done)
 
     def _do_import(self, files):
+        # Hold the application while importing, so closing the last window does not end the process mid-copy; the
+        # thread is not a daemon, so even an explicit quit lets the import finish (or clean up) instead of leaving
+        # a half-written library folder.
+        app = self.get_application()
+        app.hold()
+
         def work():
             messages = []
             for f in files:
@@ -1569,12 +1575,15 @@ class Window(Adw.ApplicationWindow):
                     messages.append(f"Could not add {f.name}: {e}")
 
             def done():
-                for message in messages:
-                    self.toasts.add_toast(Adw.Toast(title=message))
-                self.reload_library()
+                try:
+                    for message in messages:
+                        self.toasts.add_toast(Adw.Toast(title=message))
+                    self.reload_library()
+                finally:
+                    app.release()
                 return False
             GLib.idle_add(done)
-        threading.Thread(target=work, daemon=True).start()
+        threading.Thread(target=work, name="wallforge-import").start()
 
     def _credit_box(self, raw: dict) -> Gtk.Box:
         """Licence, author and the attribution line (CC BY / BY-SA ask for it), with links."""
