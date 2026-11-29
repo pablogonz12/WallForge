@@ -294,7 +294,10 @@ def _point_ready(output: str, target: Path):
         tmp.unlink(missing_ok=True)
         raise
     if old.startswith(f"{output}.ready.") and Path(old).name == old and old != target.name:
-        (STATE / old).unlink(missing_ok=True)
+        try:  # the swap is committed; a leftover file is only clutter
+            (STATE / old).unlink(missing_ok=True)
+        except OSError:
+            pass
 
 
 def current_layer(output: str) -> str:

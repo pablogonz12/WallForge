@@ -189,3 +189,18 @@ class ReadyFileCleanupTests(unittest.TestCase):
         engine.stop_spare("DP")
         self.assertTrue(outside.exists())
         self.assertTrue(other.exists())
+
+    def test_cleanup_failure_after_the_link_swap_is_not_an_error(self):
+        old, new = engine._new_ready("DP"), engine._new_ready("DP")
+        old.touch()
+        new.touch()
+        engine._point_ready("DP", old)
+        real_unlink = Path.unlink
+        def unlink(path, *args, **kwargs):
+            if path.name == old.name:
+                raise OSError("busy")
+            return real_unlink(path, *args, **kwargs)
+        with mock.patch.object(Path, "unlink", unlink):
+            engine._point_ready("DP", new)  # the swap has happened: a leftover file must not undo it
+        self.assertEqual(os.readlink(self.state / "DP.ready"), new.name)
+        self.assertTrue((self.state / "DP.ready").exists())
