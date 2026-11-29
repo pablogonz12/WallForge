@@ -126,6 +126,18 @@ class UpdateTests(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(len(self.backups()), 1)
 
+    def test_edit_hidden_by_index_flags_is_kept(self):
+        for flag in ("--assume-unchanged", "--skip-worktree"):
+            with self.subTest(flag=flag):
+                self.setUp()
+                (self.dest / "app.txt").write_text("hidden edit\n")
+                self.git("update-index", flag, "app.txt", cwd=self.dest)
+                self.assertEqual(self.git("status", "--porcelain", cwd=self.dest), "")  # status cannot see it
+                self.block_fast_forward()
+                self.assertEqual(self.update().returncode, 0)
+                [backup] = self.backups()
+                self.assertEqual((backup / "app.txt").read_text(), "hidden edit\n")
+
     def test_stash_is_kept(self):
         (self.dest / "app.txt").write_text("stashed\n")
         self.git("stash", "-q", cwd=self.dest)

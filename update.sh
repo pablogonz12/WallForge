@@ -26,6 +26,9 @@ upstream_only() {
   local refs=(--branches --tags) changes
   changes="$(git -C "$1" status --porcelain --untracked-files=no 2>/dev/null)" || return 1  # unreadable: keep it
   [ -z "$changes" ] || return 1
+  # assume-unchanged and skip-worktree entries hide their edits from status: any flagged entry keeps the copy
+  changes="$(git -C "$1" ls-files -v)" || return 1
+  [ -z "$(printf '%s\n' "$changes" | grep -v '^H ')" ] || return 1
   git -C "$1" rev-parse -q --verify FETCH_HEAD >/dev/null || return 1
   ! git -C "$1" rev-parse -q --verify refs/stash >/dev/null || return 1
   ! git -C "$1" rev-parse -q --verify HEAD >/dev/null || refs+=(HEAD)
