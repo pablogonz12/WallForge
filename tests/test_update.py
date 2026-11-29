@@ -98,6 +98,31 @@ class UpdateTests(unittest.TestCase):
         [backup] = self.backups()
         self.assertIn("topic work", self.git("log", "topic", "--format=%s", cwd=backup))
 
+    def test_commit_kept_only_by_a_tag_is_kept(self):
+        (self.dest / "tagged.txt").write_text("work\n")
+        self.commit(self.dest, "tagged work")
+        self.git("tag", "my-work", cwd=self.dest)
+        self.git("reset", "-q", "--hard", "HEAD~1", cwd=self.dest)
+        self.block_fast_forward()
+        r = self.update()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        [backup] = self.backups()
+        self.assertIn("tagged work", self.git("log", "my-work", "-1", "--format=%s", cwd=backup))
+
+    def test_upstream_tags_do_not_count_as_local_work(self):
+        self.git("tag", "v1", cwd=self.dest)  # a tag on a commit that is upstream
+        self.block_fast_forward()
+        r = self.update()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.backups(), [])
+
+    def test_unreadable_index_keeps_the_backup(self):
+        self.block_fast_forward()
+        (self.dest / ".git" / "index").write_bytes(b"not an index")
+        r = self.update()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(len(self.backups()), 1)
+
     def test_stash_is_kept(self):
         (self.dest / "app.txt").write_text("stashed\n")
         self.git("stash", "-q", cwd=self.dest)

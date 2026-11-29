@@ -20,11 +20,12 @@ trap 'rm -rf "$tmp"' EXIT
 dest="${WALLFORGE_PREFIX:-$HOME/.local/opt/wallforge}"
 while [ "$dest" != / ] && [ "${dest%/}" != "$dest" ]; do dest="${dest%/}"; done  # the backup is a sibling folder
 
-# True only when everything committed or edited in the copy at $1 is also upstream (in FETCH_HEAD). Anything that
-# cannot be checked counts as local work, so the copy is kept.
+# True only when everything committed (on HEAD, a branch or a tag) or edited in the copy at $1 is also upstream
+# (in FETCH_HEAD). Anything that cannot be checked counts as local work, so the copy is kept.
 upstream_only() {
-  local refs=(--branches)
-  [ -z "$(git -C "$1" status --porcelain --untracked-files=no 2>/dev/null)" ] || return 1
+  local refs=(--branches --tags) changes
+  changes="$(git -C "$1" status --porcelain --untracked-files=no 2>/dev/null)" || return 1  # unreadable: keep it
+  [ -z "$changes" ] || return 1
   git -C "$1" rev-parse -q --verify FETCH_HEAD >/dev/null || return 1
   ! git -C "$1" rev-parse -q --verify refs/stash >/dev/null || return 1
   ! git -C "$1" rev-parse -q --verify HEAD >/dev/null || refs+=(HEAD)
