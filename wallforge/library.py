@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import re
+import sys
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -80,7 +81,10 @@ class Item:
 
     def properties(self) -> dict:
         """User-editable property definitions of the wallpaper actually run."""
-        return (self.base_project().get("general", {}) or {}).get("properties", {}) or {}
+        base = self.base_project()
+        general = base.get("general") if isinstance(base, dict) else None
+        props = general.get("properties") if isinstance(general, dict) else None
+        return props if isinstance(props, dict) else {}
 
     def defaults(self) -> dict:
         """Property values as they would be without user changes (base ← preset)."""
@@ -101,8 +105,8 @@ class Item:
         return out
 
     def _abs_file(self, key: str, val):
-        spec = self.properties().get(key, {})
-        if spec.get("type") in ("scenetexture", "file") and isinstance(val, str) and val:
+        spec = self.properties().get(key)
+        if isinstance(spec, dict) and spec.get("type") in ("scenetexture", "file") and isinstance(val, str) and val:
             p = Path(val)
             if not p.is_absolute():
                 p = self.dir / val
@@ -118,6 +122,33 @@ def _load_json(path: Path):
         return None
 
 
+def _text(value) -> str:
+    """A JSON scalar as text; lists, objects and booleans become empty."""
+    return str(value) if isinstance(value, (str, int, float)) and not isinstance(value, bool) else ""
+
+
+def _tags(value) -> list[str]:
+    if isinstance(value, list):
+        return [t for t in map(_text, value) if t]
+    return [value] if isinstance(value, str) and value else []
+
+
+def _inside(d: Path, p: Path) -> bool:
+    """A file that, symlinks resolved, lies inside the item folder."""
+    try:
+        return p.is_file() and p.resolve().is_relative_to(d.resolve())
+    except (OSError, ValueError):
+        return False
+
+
+def _preview(d: Path, value) -> Path | None:
+    """The declared preview if it is a file inside the item folder, else any preview.* there."""
+    p = d / (_text(value) or "preview.jpg")
+    if _inside(d, p):
+        return p
+    return next((c for c in sorted(d.glob("preview.*")) if _inside(d, c)), None)
+
+
 def _scan_dir(root: Path) -> list[Item]:
     items: list[Item] = []
     if not root.is_dir():
@@ -129,35 +160,40 @@ def _scan_dir(root: Path) -> list[Item]:
         raw = _load_json(proj)
         if not isinstance(raw, dict):
             continue
-        ptype = (raw.get("type") or "").lower()
-        dep = raw.get("dependency")
-        if not ptype and dep:
-            ptype = "preset"
-        prev = raw.get("preview") or "preview.jpg"
-        preview = d / prev
-        if not preview.is_file():
-            cands = [p for p in d.glob("preview.*") if p.is_file()]
-            preview = cands[0] if cands else None
-        item = Item(
-            id=d.name,
-            dir=d,
-            title=str(raw.get("title") or d.name),
-            type=ptype or "unknown",
-            preview=preview,
-            tags=[str(t) for t in (raw.get("tags") or [])],
-            description=re.sub(r"<[^>]+>", "", str(raw.get("description") or "")),
-            dependency=str(dep) if dep else None,
-            preset=raw.get("preset") or {},
-            raw=raw,
-            source=(str(raw.get("source") or "Local") if d.name.startswith("local-") and d.parent == paths.local_dir() else "Workshop"),
-        )
-        f = raw.get("file")
-        if item.source != "Workshop" and isinstance(f, str) and not (d / f).exists():
-            item.broken = f"file {f} is missing (the original may have been moved)"
-        if item.is_preset and not item.run_dir.is_dir():
-            item.broken = f"base wallpaper {dep} is not downloaded"
-        items.append(item)
+        try:
+            items.append(_item(d, raw))
+        except Exception as e:  # one odd project must not hide the rest of the library
+            print(f"wallforge: skipping {d}: {e}", file=sys.stderr)
     return items
+
+
+def _item(d: Path, raw: dict) -> Item:
+    ptype = _text(raw.get("type")).lower()
+    dep = _text(raw.get("dependency"))
+    if not re.fullmatch(r"[\w-]+", dep):  # a Workshop id; never a path
+        dep = ""
+    if not ptype and dep:
+        ptype = "preset"
+    preset = raw.get("preset")
+    item = Item(
+        id=d.name,
+        dir=d,
+        title=_text(raw.get("title")) or d.name,
+        type=ptype or "unknown",
+        preview=_preview(d, raw.get("preview")),
+        tags=_tags(raw.get("tags")),
+        description=re.sub(r"<[^>]+>", "", _text(raw.get("description"))),
+        dependency=dep or None,
+        preset=preset if isinstance(preset, dict) else {},
+        raw=raw,
+        source=(_text(raw.get("source")) or "Local" if d.name.startswith("local-") and d.parent == paths.local_dir() else "Workshop"),
+    )
+    f = raw.get("file")
+    if item.source != "Workshop" and isinstance(f, str) and not (d / f).exists():
+        item.broken = f"file {f} is missing (the original may have been moved)"
+    if item.is_preset and not item.run_dir.is_dir():
+        item.broken = f"base wallpaper {dep} is not downloaded"
+    return item
 
 
 def _scene_json(run_dir: Path):
