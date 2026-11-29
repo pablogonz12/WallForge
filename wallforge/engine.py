@@ -8,6 +8,7 @@ import signal
 import subprocess
 import sys
 import time
+import uuid
 from pathlib import Path
 
 from . import library, paths, texpatch, webplayer
@@ -255,6 +256,50 @@ def _spare_file(output: str): return STATE / f"{output}.spare"
 def _layer_file(output: str): return STATE / f"{output}.layer"
 
 
+def _new_ready(output: str) -> Path:
+    return STATE / f"{output}.ready.{uuid.uuid4().hex}"
+
+
+def _drop_ready(output: str, path) -> None:
+    """Delete one launch's ready file: only this output's, and only inside STATE."""
+    p = Path(str(path or ""))
+    if p.parent == STATE and p.name.startswith(f"{output}.ready."):
+        p.unlink(missing_ok=True)
+
+
+def _clear_ready(output: str) -> None:
+    """Remove the canonical ready link and the launch file it points at."""
+    ready = STATE / f"{output}.ready"
+    if ready.is_symlink():
+        _drop_ready(output, STATE / os.readlink(ready))
+    ready.unlink(missing_ok=True)
+
+
+def _spare_ready(f: Path, output: str) -> None:
+    try:
+        _drop_ready(output, json.loads(f.read_text()).get("ready"))
+    except Exception:
+        pass
+
+
+def _point_ready(output: str, target: Path):
+    """Keep the canonical reader pointed at this renderer, even before it writes its first frame."""
+    ready = STATE / f"{output}.ready"
+    old = os.readlink(ready) if ready.is_symlink() else ""
+    tmp = STATE / f".{output}.ready.{uuid.uuid4().hex}.tmp"
+    try:  # swap atomically: if this fails, the previous link (and renderer) stays as it was
+        tmp.symlink_to(target.name)
+        os.replace(tmp, ready)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
+    if old.startswith(f"{output}.ready.") and Path(old).name == old and old != target.name:
+        try:  # the swap is committed; a leftover file is only clutter
+            (STATE / old).unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
 def current_layer(output: str) -> str:
     """The layer the visible renderer actually sits on ("bottom" or "background")."""
     try:
@@ -309,8 +354,7 @@ def preload(cfg, item: library.Item, output: str) -> bool:
     if cur and cur.get("id") == item.id:
         return True
     stop_spare(output)
-    ready = STATE / f"{output}.spare.ready"
-    ready.unlink(missing_ok=True)
+    ready = _new_ready(output)
     args = build_native_args(cfg, item, output)
     args += ["--hidden", "--ready-file", str(ready)]
     STATE.mkdir(parents=True, exist_ok=True)
@@ -331,6 +375,7 @@ def stop_spare_all():
             os.kill(int(json.loads(f.read_text())["pid"]), signal.SIGTERM)
         except Exception:
             pass
+        _spare_ready(f, f.name[: -len(".spare")])
         f.unlink(missing_ok=True)
 
 
@@ -339,6 +384,7 @@ def stop_spare(output: str):
     if sp:
         try: os.kill(int(sp["pid"]), signal.SIGTERM)
         except ProcessLookupError: pass
+    _spare_ready(_spare_file(output), output)
     _spare_file(output).unlink(missing_ok=True)
 
 
@@ -354,6 +400,9 @@ def promote(cfg, item: library.Item, output: str) -> bool:
         try: os.kill(pid, signal.SIGTERM)
         except ProcessLookupError: pass
     _pidfile(output).write_text(str(sp["pid"]))
+    if sp.get("ready"):
+        _point_ready(output, Path(sp["ready"]))
+        _marker(output).write_text("native")
     _spare_file(output).unlink(missing_ok=True)
     return True
 
@@ -433,6 +482,7 @@ def stop(output: str, wait: float = 3.0):
             try: os.kill(pid, signal.SIGKILL)
             except ProcessLookupError: pass
     _pidfile(output).unlink(missing_ok=True)
+    _clear_ready(output)
 
 
 def _busy_file(output: str): return STATE / f"{output}.busy"
@@ -466,36 +516,61 @@ def _start(cfg, item: library.Item, output: str, overrides: dict | None = None, 
     if not prev or web_item:
         stop(output)
     ready = STATE / f"{output}.ready"
-    ready.unlink(missing_ok=True)
     STATE.mkdir(parents=True, exist_ok=True)
-    clear_stopped(output)
     web = use_web(item) and not legacy
     native = not web and use_native(cfg, item) and not legacy
-    _marker(output).write_text("web" if web else "native" if native else "legacy")
     log = open(STATE / f"{output}.log", "w")
     if web:
+        ready.unlink(missing_ok=True)
         args = build_web_args(cfg, item, output, overrides)
         pkg_root = str(Path(__file__).resolve().parent.parent)
         env = dict(os.environ)
         env["PYTHONPATH"] = pkg_root + (os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else "")
-        p = subprocess.Popen(args, cwd=pkg_root, env=env, stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
+        try:
+            p = subprocess.Popen(args, cwd=pkg_root, env=env, stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
+        finally:
+            log.close()
+        clear_stopped(output)
+        _marker(output).write_text("web")
         _pidfile(output).write_text(str(p.pid))
         return p.pid
     args = build_native_args(cfg, item, output, overrides) if native else build_args(cfg, item, output, overrides)
+    launch_ready = _new_ready(output) if native else None
     if native:
-        args += ["--ready-file", str(ready)]
+        args += ["--ready-file", str(launch_ready)]
     eng_dir = Path(args[0]).parent
-    p = subprocess.Popen(args, cwd=str(eng_dir), env=dict(os.environ) if native else _env(eng_dir), stdout=log, stderr=subprocess.STDOUT,
-                         start_new_session=True)
-    _pidfile(output).write_text(str(p.pid))
-    _layer_file(output).write_text("background" if native and "--layer" in args and args[args.index("--layer") + 1] == "background" else "bottom")
+    try:
+        p = subprocess.Popen(args, cwd=str(eng_dir), env=dict(os.environ) if native else _env(eng_dir), stdout=log,
+                             stderr=subprocess.STDOUT, start_new_session=True)
+    finally:
+        log.close()
     if prev and native:
         end = time.monotonic() + 2.0
-        while time.monotonic() < end and not ready.exists() and p.poll() is None:
+        while time.monotonic() < end and not launch_ready.exists() and p.poll() is None:
             time.sleep(0.02)
+        if not launch_ready.exists() and p.poll() is not None:
+            p.wait()
+            launch_ready.unlink(missing_ok=True)
+            raise RuntimeError(f"{output}: renderer exited before presenting a frame")
+    if native:
+        try:  # before the old renderer is retired, so a failure here leaves it showing
+            _point_ready(output, launch_ready)
+        except BaseException:
+            if p.poll() is None:
+                p.kill()
+            p.wait()
+            launch_ready.unlink(missing_ok=True)
+            raise
+    else:
+        ready.unlink(missing_ok=True)
+    if prev and native:
         for q in prev:
             try: os.kill(q, signal.SIGTERM)
             except ProcessLookupError: pass
+    clear_stopped(output)
+    _marker(output).write_text("native" if native else "legacy")
+    _pidfile(output).write_text(str(p.pid))
+    _layer_file(output).write_text("background" if native and "--layer" in args and args[args.index("--layer") + 1] == "background" else "bottom")
     return p.pid
 
 
