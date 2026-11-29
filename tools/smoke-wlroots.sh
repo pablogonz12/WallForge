@@ -25,8 +25,12 @@ logs=$(realpath "$logs")
 chmod 700 "$work/runtime"
 spid= rpid=
 cleanup() {
-    [[ -z $rpid ]] || kill "$rpid" 2>/dev/null || :
-    [[ -z $spid ]] || kill "$spid" 2>/dev/null || :
+    local pid i
+    for pid in $rpid $spid; do kill -TERM "$pid" 2>/dev/null || :; done
+    for pid in $rpid $spid; do  # up to 5 s each to stop cleanly, then force it
+        for ((i=0; i<50; i++)); do kill -0 "$pid" 2>/dev/null || break; sleep 0.1; done
+        kill -KILL "$pid" 2>/dev/null || :
+    done
     wait 2>/dev/null || :
     rm -rf "$work"
 }
