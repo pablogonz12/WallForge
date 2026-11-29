@@ -133,16 +133,20 @@ def _tags(value) -> list[str]:
     return [value] if isinstance(value, str) and value else []
 
 
+def _inside(d: Path, p: Path) -> bool:
+    """A file that, symlinks resolved, lies inside the item folder."""
+    try:
+        return p.is_file() and p.resolve().is_relative_to(d.resolve())
+    except (OSError, ValueError):
+        return False
+
+
 def _preview(d: Path, value) -> Path | None:
     """The declared preview if it is a file inside the item folder, else any preview.* there."""
-    name = _text(value) or "preview.jpg"
-    p = d / name
-    try:
-        if p.is_file() and p.resolve().is_relative_to(d.resolve()):
-            return p
-    except (OSError, ValueError):
-        pass
-    return next((c for c in sorted(d.glob("preview.*")) if c.is_file()), None)
+    p = d / (_text(value) or "preview.jpg")
+    if _inside(d, p):
+        return p
+    return next((c for c in sorted(d.glob("preview.*")) if _inside(d, c)), None)
 
 
 def _scan_dir(root: Path) -> list[Item]:

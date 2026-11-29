@@ -57,6 +57,15 @@ class MalformedProjectTest(unittest.TestCase):
             if it.preview is not None:
                 self.assertTrue(it.preview.resolve().is_relative_to(it.dir.resolve()))
 
+    def test_preview_symlink_outside_the_item_is_ignored(self):
+        outside = self.root.parent / "outside.jpg"
+        outside.write_bytes(b"x")
+        d = self.project("400", {"type": "video", "title": "T"})  # no "preview": falls back to preview.*
+        (d / "preview.jpg").symlink_to(outside)
+        (d / "preview.png").write_bytes(b"inside")
+        [it] = library.scan()
+        self.assertEqual(it.preview, d / "preview.png")
+
     def test_string_tags_are_not_split_into_letters(self):
         self.project("300", {"type": "video", "tags": "Anime", "title": "T"})
         [it] = library.scan()
