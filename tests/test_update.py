@@ -80,6 +80,9 @@ class UpdateTests(unittest.TestCase):
         r = self.update()
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(self.git("log", "-1", "--format=%s", cwd=self.dest).strip(), "v1 rewritten")
+        # The old commit is no longer upstream, so it cannot be proven safe: the copy is kept rather than guessed about.
+        [backup] = self.backups()
+        self.assertEqual(self.git("log", "-1", "--format=%s", cwd=backup).strip(), "v1")
 
     def block_fast_forward(self):
         """An untracked file at a path the release adds: the merge refuses, the tracked tree stays clean."""
