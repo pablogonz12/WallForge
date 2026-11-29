@@ -1,4 +1,5 @@
 """Switch renderers without starting a process or needing a display."""
+import json
 import os
 import signal
 import tempfile
@@ -66,6 +67,16 @@ class SwitchTests(unittest.TestCase):
         self.assertFalse((self.state / "DP.switch.ready").exists())
         self.proc.kill.assert_not_called()
 
+    def test_old_ready_during_wait_does_not_hide_new_exit(self):
+        (self.state / "DP.ready").unlink()
+        self.proc.poll.side_effect = [None, 1, 1]
+        with mock.patch.object(engine.time, "sleep", side_effect=lambda _: (self.state / "DP.ready").touch()):
+            with self.assertRaises(RuntimeError):
+                self.start()
+        self.assertEqual((self.state / "DP.pid").read_text(), str(self.old))
+        self.assertTrue((self.state / "DP.ready").exists())
+        engine.os.kill.assert_not_called()
+
     def test_spawn_failure_restores_readiness(self):
         engine.subprocess.Popen.side_effect = OSError("cannot start")
         with self.assertRaises(OSError):
@@ -86,11 +97,14 @@ class SwitchTests(unittest.TestCase):
         self.assertTrue(engine.pausable("DP"))
 
     def test_promotes_preloaded_spare(self):
-        engine.spare.return_value = {"id": "new", "pid": 123456}
+        spare_ready = self.state / "DP.ready.spare"
+        spare_ready.touch()
+        engine.spare.return_value = {"id": "new", "pid": 123456, "ready": str(spare_ready)}
         self.assertEqual(self.start(), 123456)
         self.assertEqual(engine.os.kill.call_args_list,
                          [mock.call(123456, signal.SIGUSR1), mock.call(self.old, signal.SIGTERM)])
         self.assertEqual((self.state / "DP.pid").read_text(), "123456")
+        self.assertEqual((self.state / "DP.ready").resolve(), spare_ready)
         engine.subprocess.Popen.assert_not_called()
 
     def test_web_stops_first(self):
@@ -107,3 +121,54 @@ class SwitchTests(unittest.TestCase):
             self.assertEqual(self.start(), self.proc.pid)
         sleep.assert_not_called()
         self.assertEqual((self.state / "DP.pid").read_text(), str(self.proc.pid))
+
+
+class ReadyFileCleanupTests(unittest.TestCase):
+    """Every launch gets its own ready file; stopping must not leave them behind in the runtime folder."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.state = Path(tmp.name) / "state"
+        self.state.mkdir()
+        for patch in (mock.patch.object(engine, "STATE", self.state), mock.patch.object(engine.os, "kill"),
+                      mock.patch.object(engine, "find_pids", return_value=[])):
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    def leftovers(self):
+        return sorted(p.name for p in self.state.iterdir() if ".ready" in p.name)
+
+    def spare_file(self, ready, pid):
+        engine._spare_file("DP").write_text(json.dumps({"id": "x", "pid": pid, "ready": str(ready)}))
+
+    def test_stop_removes_the_current_ready_link_and_its_file(self):
+        launch = engine._new_ready("DP")
+        launch.touch()
+        engine._point_ready("DP", launch)
+        engine.stop("DP", wait=0)
+        self.assertEqual(self.leftovers(), [])
+
+    def test_stop_spare_removes_the_spare_ready_file(self):
+        launch = engine._new_ready("DP")
+        launch.touch()
+        self.spare_file(launch, os.getpid())
+        engine.stop_spare("DP")
+        self.assertEqual(self.leftovers(), [])
+
+    def test_stop_spare_all_removes_ready_files_even_of_dead_spares(self):
+        launch = engine._new_ready("DP")
+        launch.touch()
+        self.spare_file(launch, 2 ** 22 + 1)
+        engine.stop_spare_all()
+        self.assertEqual(self.leftovers(), [])
+
+    def test_only_this_outputs_files_inside_state_are_removed(self):
+        outside = self.state.parent / "DP.ready.keep"
+        outside.touch()
+        other = engine._new_ready("HDMI")
+        other.touch()
+        self.spare_file(outside, 1)
+        engine.stop_spare("DP")
+        self.assertTrue(outside.exists())
+        self.assertTrue(other.exists())
