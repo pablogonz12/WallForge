@@ -68,7 +68,25 @@ def _new_dir(name: str) -> Path:
 
 
 def _write_project(d: Path, data: dict) -> None:
-    (d / "project.json").write_text(json.dumps(data, indent=2, ensure_ascii=False))
+    """Write project.json atomically, so a failed update leaves the previous file intact."""
+    fd, tmp = tempfile.mkstemp(dir=d, prefix=".project.", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(json.dumps(data, indent=2, ensure_ascii=False))
+        os.replace(tmp, d / "project.json")
+    except BaseException:
+        Path(tmp).unlink(missing_ok=True)
+        raise
+
+
+def _record_preview(d: Path, data: dict, preview: str | None) -> None:
+    """Optionally add a generated preview to an already written project.json; never fails the import."""
+    if not preview:
+        return
+    try:
+        _write_project(d, {**data, "preview": preview})
+    except OSError:
+        pass
 
 
 def _thumb(src: Path, dest: Path, video: bool = True) -> str | None:
@@ -180,9 +198,7 @@ def import_web(path: Path) -> Path:
         project = {"type": "web", "file": entry, "title": src.name, "source": "Local"}
         _write_project(d, _meta(d, project, prev))
         if not prev:
-            prev = _web_thumb(d)
-            if prev:
-                _write_project(d, _meta(d, project, prev))
+            _record_preview(d, project, _web_thumb(d))
     except Exception:
         shutil.rmtree(d, ignore_errors=True)
         raise
@@ -294,10 +310,7 @@ def import_lively(path: Path) -> Path:
                         proj["preview"] = p
             _write_project(d, proj)
             if proj["lively_type"] in ("web", "webaudio") and not proj.get("preview"):
-                p = _web_thumb(d)
-                if p:
-                    proj["preview"] = p
-                    _write_project(d, proj)
+                _record_preview(d, proj, _web_thumb(d))
         except Exception:
             shutil.rmtree(d, ignore_errors=True)
             raise

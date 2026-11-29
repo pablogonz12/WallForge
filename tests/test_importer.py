@@ -129,6 +129,36 @@ class LocalImportTest(Base):
                 self.assertEqual(json.loads((d / "project.json").read_text())["preview"], "preview.jpg")
                 self.assertEqual((d / "preview.jpg").read_bytes(), b"shipped")
 
+    def test_failed_preview_metadata_write_keeps_the_import(self):
+        web = self.t / "site"
+        web.mkdir()
+        (web / "index.html").write_text("<html>")
+        lively = self.zip("lw.zip", {"LivelyInfo.json": json.dumps({"Type": "web", "FileName": "page.html"}),
+                                     "page.html": "<html>"})
+        real = importer._write_project
+        for src in (web, lively):
+            with self.subTest(src=src.name):
+                calls = []
+                def write(d, data):
+                    calls.append(dict(data))
+                    if len(calls) > 1:  # the optional update that records the generated preview
+                        raise OSError("No space left on device")
+                    real(d, data)
+                with mock.patch.object(importer, "_web_thumb", return_value="preview.jpg"), \
+                     mock.patch.object(importer, "_write_project", side_effect=write):
+                    d = importer.import_path(src)
+                self.assertTrue(d.is_dir())
+                self.assertNotIn("preview", json.loads((d / "project.json").read_text()))
+
+    def test_project_json_is_written_atomically(self):
+        d = self.t / "atomic"
+        d.mkdir()
+        (d / "project.json").write_text('{"title": "old"}')
+        with mock.patch.object(importer.os, "replace", side_effect=OSError("disk full")), self.assertRaises(OSError):
+            importer._write_project(d, {"title": "new"})
+        self.assertEqual(json.loads((d / "project.json").read_text()), {"title": "old"})
+        self.assertEqual(sorted(p.name for p in d.iterdir()), ["project.json"])
+
     def test_lively_existing_thumbnail_preserved(self):
         z = self.zip("existing.zip", {"LivelyInfo.json": json.dumps(
             {"Type": "web", "FileName": "page.html", "Thumbnail": "thumb.png"}),
