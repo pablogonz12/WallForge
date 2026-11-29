@@ -212,10 +212,11 @@ class Supervisor:
             it = self.items.get(iid)
         return it
 
-    def _start(self, cfg, name: str, iid: str, why: str) -> bool:
+    def _start(self, cfg, name: str, iid: str, why: str) -> bool | None:
+        """True on success, False on an attempted failure, None when no start was attempted."""
         it = self._item(iid)
         if not it or it.broken:
-            return False
+            return None
         try:
             self.eng.start(cfg, it, name)
         except Exception as e:
@@ -248,7 +249,7 @@ class Supervisor:
                               name, len(hist), CRASH_WINDOW, GIVE_UP_FOR // 60, engine.STATE / f"{name}.log")
                     continue
                 why = "first start" if not hist else f"restart #{len(hist)}"
-                if self._start(cfg, name, iid, why):
+                if self._start(cfg, name, iid, why) is not None:
                     hist.append(now)
                     # the first crash is restarted at once; backoff only when it keeps dying
                     k = len(hist)

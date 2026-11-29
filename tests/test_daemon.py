@@ -260,6 +260,41 @@ class SupervisorTests(unittest.TestCase):
         self.tick(dt=1)
         self.assertEqual(self.eng.started, ["DP-2"])
 
+    def test_raised_start_attempts_back_off_and_give_up_then_retry(self):
+        self.live = live(("DP-2", "A"))
+        attempts = []
+
+        def fail(cfg, item, name):
+            attempts.append(self.t[0])
+            raise FileNotFoundError("renderer missing")
+
+        self.eng.start = fail
+        with self.assertLogs("wallforge.daemon", level="WARNING") as logs:
+            self.tick(dt=0)
+            self.tick(dt=0.01)  # first retry is immediate, like a crash
+            self.assertEqual(len(attempts), 2)
+            self.assertAlmostEqual(self.sup.wait_hint(self.cfg, self.live, 5), 0.5)
+            self.tick(dt=0.1)
+            self.assertEqual(len(attempts), 2)
+            self.tick(dt=0.4)
+            self.tick(dt=1)
+            self.tick(dt=2)
+            self.tick(dt=4)  # limit reached: give up without another start
+            self.assertEqual(len(attempts), daemon.CRASH_LIMIT)
+            self.assertAlmostEqual(self.sup.wait_hint(self.cfg, self.live, 5), 5)
+            self.tick(dt=5)
+            self.assertEqual(len(attempts), daemon.CRASH_LIMIT)
+            self.tick(dt=daemon.GIVE_UP_FOR)
+            self.assertEqual(len(attempts), daemon.CRASH_LIMIT + 1)
+        self.assertEqual(sum("giving up" in line for line in logs.output), 1)
+
+    def test_missing_item_is_not_counted_as_a_failed_start(self):
+        self.live = live(("DP-2", "A"))
+        self.sup.items = {}
+        self.tick()
+        self.assertEqual(self.sup.starts["DP-2"], [])
+        self.assertEqual(self.eng.started, [])
+
     def test_gui_switch_or_stop_in_progress_is_not_a_crash(self):
         self.eng.alive.add("HDMI-A-2")
         self.eng.flag_busy.add("DP-2")  # engine.stop/start running on it
