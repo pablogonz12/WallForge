@@ -25,6 +25,7 @@ API = "https://commons.wikimedia.org/w/api.php"
 SOURCE = "Wikimedia"
 PAGE_SIZE = 24  # raw search hits per page; portrait/low-res ones are filtered out afterwards
 MIN_WIDTH = 1280
+MIN_HEIGHT = 720
 MIN_RATIO = 1.4  # landscape only
 MIN_SECONDS = 3
 MAX_DOWNLOAD = 500 * 1024 ** 2
@@ -93,13 +94,13 @@ def _get(params: dict) -> dict:
 def best_source(info: dict) -> dict | None:
     """The file to download: the largest WebM transcode up to 1080p, else the original when it is WebM/MP4."""
     cands = [d for d in info.get("derivatives", []) if str(d.get("type", "")).startswith("video/webm")
-             and 720 <= int(d.get("height") or 0) <= 1080 and d.get("src")]
+             and MIN_HEIGHT <= int(d.get("height") or 0) <= 1080 and d.get("src")]
     if cands:
         d = max(cands, key=lambda x: x["height"])
         secs = float(info.get("duration") or 0)
         return {"url": d["src"], "width": d["width"], "height": d["height"], "ext": ".webm",
                 "size": int(d.get("bandwidth", 0) / 8 * secs) or None}
-    if info.get("mime") in ("video/webm", "video/mp4") and int(info.get("height") or 0) <= 1440 and info.get("url"):
+    if info.get("mime") in ("video/webm", "video/mp4") and MIN_HEIGHT <= int(info.get("height") or 0) <= 1440 and info.get("url"):
         ext = ".webm" if info["mime"] == "video/webm" else ".mp4"
         return {"url": info["url"], "width": info["width"], "height": info["height"], "ext": ext, "size": info.get("size")}
     return None

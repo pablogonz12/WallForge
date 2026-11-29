@@ -37,6 +37,12 @@ class Parse(unittest.TestCase):
         self.assertTrue(r["download"]["url"].endswith(".1080p.vp9.webm"))
         self.assertEqual(r["download"]["ext"], ".webm")
 
+    def test_original_fallback_needs_720p(self):
+        orig = {"mime": "video/webm", "url": "https://x/a.webm", "size": 1, "derivatives": []}
+        self.assertIsNone(commons.best_source({**orig, "width": 1280, "height": 640}))
+        self.assertEqual(commons.best_source({**orig, "width": 1280, "height": 720})["height"], 720)
+        self.assertEqual(commons.best_source({**orig, "width": 2560, "height": 1440})["height"], 1440)
+
     def test_licences(self):
         for ok in ("CC BY-SA 4.0", "CC BY 3.0", "Public domain", "CC0", "CC BY 2.0"):
             self.assertTrue(commons.licence_ok(ok), ok)
