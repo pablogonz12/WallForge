@@ -167,5 +167,19 @@ class ConfigTest(unittest.TestCase):
         self.assertEqual(config.Config().data["outputs"], {"DP-1": {"id": "1"}, "DP-2": {"id": "2"}})
 
 
+    def test_failed_output_write_is_not_saved_later(self):
+        self.write({"version": 6, "outputs": {"DP-1": {"id": "1"}}})
+        cfg = config.Config()
+        with mock.patch.object(config.os, "replace", side_effect=OSError("disk full")), \
+             self.assertRaises(OSError):
+            cfg.update_outputs({"DP-1": {"id": "failed"}}, [])
+        self.assertEqual(cfg.data["outputs"], {"DP-1": {"id": "1"}})
+        self.assertEqual([p.name for p in self.dir.glob("config.*.tmp")], [])
+        cfg.data["window"]["w"] = 900  # a later, unrelated save
+        cfg.save()
+        saved = config.Config().data
+        self.assertEqual((saved["outputs"], saved["window"]["w"]), ({"DP-1": {"id": "1"}}, 900))
+
+
 if __name__ == "__main__":
     unittest.main()

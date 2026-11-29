@@ -155,9 +155,13 @@ class Config:
     def _write(self):
         CONFIG_DIR.mkdir(parents=True, exist_ok=True)
         fd, tmp = tempfile.mkstemp(dir=CONFIG_DIR, prefix="config.", suffix=".tmp")
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            json.dump(self.data, fh, indent=2, sort_keys=True)
-        os.replace(tmp, CONFIG_FILE)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                json.dump(self.data, fh, indent=2, sort_keys=True)
+            os.replace(tmp, CONFIG_FILE)
+        except BaseException:
+            Path(tmp).unlink(missing_ok=True)
+            raise
         self._output_snapshot = self._output_state()
 
     def update_outputs(self, assignments: dict, live: list[dict]):
@@ -169,9 +173,14 @@ class Config:
             _, outputs, displaced = resolve_state(fresh.data.get("outputs", {}),
                                                   fresh.data.get("displaced_outputs", []), live)
             outputs.update(assignments)
+            previous = (self.data.get("outputs", {}), self.data.get("displaced_outputs", []))
             self.data["outputs"] = outputs
             self.data["displaced_outputs"] = displaced
-            self._write()
+            try:
+                self._write()
+            except BaseException:  # a failed write must not be saved later by an unrelated save()
+                self.data["outputs"], self.data["displaced_outputs"] = previous
+                raise
 
     # convenience
     def values_for(self, item_id: str) -> dict:
