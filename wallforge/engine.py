@@ -286,8 +286,13 @@ def _point_ready(output: str, target: Path):
     """Keep the canonical reader pointed at this renderer, even before it writes its first frame."""
     ready = STATE / f"{output}.ready"
     old = os.readlink(ready) if ready.is_symlink() else ""
-    ready.unlink(missing_ok=True)
-    ready.symlink_to(target.name)
+    tmp = STATE / f".{output}.ready.{uuid.uuid4().hex}.tmp"
+    try:  # swap atomically: if this fails, the previous link (and renderer) stays as it was
+        tmp.symlink_to(target.name)
+        os.replace(tmp, ready)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
     if old.startswith(f"{output}.ready.") and Path(old).name == old and old != target.name:
         (STATE / old).unlink(missing_ok=True)
 
@@ -544,13 +549,21 @@ def _start(cfg, item: library.Item, output: str, overrides: dict | None = None, 
             p.wait()
             launch_ready.unlink(missing_ok=True)
             raise RuntimeError(f"{output}: renderer exited before presenting a frame")
+    if native:
+        try:  # before the old renderer is retired, so a failure here leaves it showing
+            _point_ready(output, launch_ready)
+        except BaseException:
+            if p.poll() is None:
+                p.kill()
+            p.wait()
+            launch_ready.unlink(missing_ok=True)
+            raise
+    else:
+        ready.unlink(missing_ok=True)
+    if prev and native:
         for q in prev:
             try: os.kill(q, signal.SIGTERM)
             except ProcessLookupError: pass
-    if native:
-        _point_ready(output, launch_ready)
-    else:
-        ready.unlink(missing_ok=True)
     clear_stopped(output)
     _marker(output).write_text("native" if native else "legacy")
     _pidfile(output).write_text(str(p.pid))

@@ -123,6 +123,23 @@ class SwitchTests(unittest.TestCase):
         self.assertEqual((self.state / "DP.pid").read_text(), str(self.proc.pid))
 
 
+    def test_ready_link_failure_stops_the_replacement_and_keeps_the_old(self):
+        launched = []
+        def ready(_):
+            args = engine.subprocess.Popen.call_args.args[0]
+            launched.append(Path(args[args.index("--ready-file") + 1]))
+            launched[-1].touch()
+        with mock.patch.object(engine.time, "sleep", side_effect=ready), \
+             mock.patch.object(engine.os, "replace", side_effect=OSError("read-only")), \
+             self.assertRaises(OSError):
+            self.start()
+        self.proc.kill.assert_called_once()
+        self.proc.wait.assert_called()
+        self.assertFalse(launched[0].exists())
+        self.assert_old_state()
+        self.assertEqual((self.state / "DP.ready").read_text(), "1")  # the old renderer's signal is untouched
+        self.assertEqual(sorted(p.name for p in self.state.iterdir() if "ready" in p.name), ["DP.ready"])
+
 class ReadyFileCleanupTests(unittest.TestCase):
     """Every launch gets its own ready file; stopping must not leave them behind in the runtime folder."""
 
