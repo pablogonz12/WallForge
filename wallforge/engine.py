@@ -466,36 +466,61 @@ def _start(cfg, item: library.Item, output: str, overrides: dict | None = None, 
     if not prev or web_item:
         stop(output)
     ready = STATE / f"{output}.ready"
-    ready.unlink(missing_ok=True)
     STATE.mkdir(parents=True, exist_ok=True)
-    clear_stopped(output)
     web = use_web(item) and not legacy
     native = not web and use_native(cfg, item) and not legacy
-    _marker(output).write_text("web" if web else "native" if native else "legacy")
     log = open(STATE / f"{output}.log", "w")
     if web:
+        ready.unlink(missing_ok=True)
         args = build_web_args(cfg, item, output, overrides)
         pkg_root = str(Path(__file__).resolve().parent.parent)
         env = dict(os.environ)
         env["PYTHONPATH"] = pkg_root + (os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else "")
-        p = subprocess.Popen(args, cwd=pkg_root, env=env, stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
+        try:
+            p = subprocess.Popen(args, cwd=pkg_root, env=env, stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
+        finally:
+            log.close()
+        clear_stopped(output)
+        _marker(output).write_text("web")
         _pidfile(output).write_text(str(p.pid))
         return p.pid
     args = build_native_args(cfg, item, output, overrides) if native else build_args(cfg, item, output, overrides)
     if native:
         args += ["--ready-file", str(ready)]
     eng_dir = Path(args[0]).parent
-    p = subprocess.Popen(args, cwd=str(eng_dir), env=dict(os.environ) if native else _env(eng_dir), stdout=log, stderr=subprocess.STDOUT,
-                         start_new_session=True)
-    _pidfile(output).write_text(str(p.pid))
-    _layer_file(output).write_text("background" if native and "--layer" in args and args[args.index("--layer") + 1] == "background" else "bottom")
+    backup = STATE / f"{output}.switch.ready"
+    backup.unlink(missing_ok=True)
+    had_ready = bool(prev and native and ready.exists())
+    if had_ready:
+        ready.replace(backup)
+    else:
+        ready.unlink(missing_ok=True)
+    try:
+        p = subprocess.Popen(args, cwd=str(eng_dir), env=dict(os.environ) if native else _env(eng_dir), stdout=log,
+                             stderr=subprocess.STDOUT, start_new_session=True)
+    except Exception:
+        if had_ready:
+            backup.replace(ready)
+        raise
+    finally:
+        log.close()
     if prev and native:
         end = time.monotonic() + 2.0
         while time.monotonic() < end and not ready.exists() and p.poll() is None:
             time.sleep(0.02)
+        if not ready.exists() and p.poll() is not None:
+            p.wait()
+            if had_ready:
+                backup.replace(ready)
+            raise RuntimeError(f"{output}: renderer exited before presenting a frame")
+        backup.unlink(missing_ok=True)
         for q in prev:
             try: os.kill(q, signal.SIGTERM)
             except ProcessLookupError: pass
+    clear_stopped(output)
+    _marker(output).write_text("native" if native else "legacy")
+    _pidfile(output).write_text(str(p.pid))
+    _layer_file(output).write_text("background" if native and "--layer" in args and args[args.index("--layer") + 1] == "background" else "bottom")
     return p.pid
 
 
