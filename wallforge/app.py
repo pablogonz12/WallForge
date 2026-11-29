@@ -560,11 +560,26 @@ class Window(Adw.ApplicationWindow):
         def work():
             err = ""
             try:
-                self.cfg.update_outputs({}, list(mons.values()))
+                self.cfg.update_outputs({}, monitors.outputs())
                 for o in outputs:
+                    before = next((m for m in monitors.outputs() if m["name"] == o), None)
+                    if before is None:
+                        raise RuntimeError(f"{o}: monitor disconnected before start")
+                    was_stopped = engine.is_stopped(o)
                     engine.start(self.cfg, it, o)
-                    self.cfg.update_outputs({o: {"id": it.id, "ident": mons.get(o, {}).get("ident", "")}},
-                                            list(mons.values()))
+                    try:
+                        live = monitors.outputs()
+                        after = next((m for m in live if m["name"] == o), None)
+                        if after is None or before.get("ident", "") != after.get("ident", ""):
+                            raise RuntimeError(f"{o}: monitor changed during start")
+                        self.cfg.update_outputs({o: {"id": it.id, "ident": after.get("ident", "")}}, live)
+                    except Exception:
+                        try:
+                            engine.stop(o)
+                        finally:
+                            if was_stopped:
+                                engine.mark_stopped(o)
+                        raise
                     self._remember(o, it.id)
                 if sync and outputs:
                     theme.sync(self.cfg, it, outputs[0] if len(outputs) == 1 else None)
