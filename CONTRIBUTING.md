@@ -14,7 +14,7 @@ Wallpaper Engine; see [Reporting a wallpaper](docs/troubleshooting.md#reporting-
 
 ```bash
 python3 -m unittest discover -s tests          # Python tests, no display needed
-pip install ruff && ruff check wallforge tests # lint
+pip install ruff==0.17.6 && ruff check wallforge tests # lint (the version CI uses)
 cd render && cargo build --release && cargo test --release
 ```
 
