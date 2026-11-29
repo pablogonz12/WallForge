@@ -34,3 +34,23 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
       - name: Tests
         run: cargo test --release --manifest-path render/Cargo.toml
+
+  wlroots-smoke:
+    # A private headless Sway (pixman, no GPU): the renderer must draw a scene and a video on the background layer
+    # and exit cleanly on SIGTERM. See tools/smoke-wlroots.sh.
+    runs-on: ubuntu-latest
+    container: archlinux:latest
+    steps:
+      - run: pacman -Syu --noconfirm --needed git sway grim mesa rust clang ffmpeg libva pkgconf python ttf-dejavu
+      - uses: actions/checkout@v4
+      - name: Build the renderer
+        run: cargo build --release --locked --manifest-path render/Cargo.toml
+      - name: Headless Sway smoke test
+        run: |
+          setcap -r /usr/bin/sway || true  # file capabilities are refused inside the container
+          useradd -m tester
+          chmod -R a+rX "$GITHUB_WORKSPACE"
+          su tester -s /bin/bash -c "SMOKE_LOG_DIR=/tmp/smoke-logs '$GITHUB_WORKSPACE/tools/smoke-wlroots.sh' '$GITHUB_WORKSPACE/render/target/release/wallforge-render'"
+      - name: Logs
+        if: failure()
+        run: tail -n 40 /tmp/smoke-logs/*.log || true
