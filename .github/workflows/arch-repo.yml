@@ -24,7 +24,7 @@ jobs:
       - name: Install build tools
         run: pacman -Syu --noconfirm --needed git rust clang ffmpeg libva libglvnd pkgconf
 
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 0
 
