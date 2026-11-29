@@ -1,0 +1,94 @@
+"""update.sh against disposable git repositories: an update never throws away local work."""
+
+import os
+import shutil
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+
+UPDATE = Path(__file__).resolve().parents[1] / "update.sh"
+
+
+@unittest.skipUnless(shutil.which("git"), "git is required")
+class UpdateTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.env = {**os.environ, "HOME": str(self.root / "home"), "GIT_CONFIG_GLOBAL": os.devnull,
+                    "GIT_CONFIG_NOSYSTEM": "1", "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@example.invalid",
+                    "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@example.invalid", "GIT_TERMINAL_PROMPT": "0"}
+        self.upstream = self.root / "upstream"
+        self.git("init", "-q", "-b", "main", str(self.upstream))
+        # install.sh is stubbed: update.sh execs it, and that is all these tests need from it
+        (self.upstream / "install.sh").write_text('echo "installed from $(cd "$(dirname "$0")" && pwd)"\n')
+        (self.upstream / "app.txt").write_text("v1\n")
+        self.commit(self.upstream, "v1")
+        self.dest = self.root / "opt" / "wallforge"
+        self.dest.parent.mkdir()
+        self.git("clone", "-q", str(self.upstream), str(self.dest))
+
+    def git(self, *args, cwd=None):
+        return subprocess.run(["git", *args], cwd=cwd, env=self.env, check=True, capture_output=True, text=True).stdout
+
+    def commit(self, repo, msg):
+        self.git("add", "-A", cwd=repo)
+        self.git("commit", "-qm", msg, cwd=repo)
+
+    def release(self, text="v2\n"):
+        (self.upstream / "app.txt").write_text(text)
+        self.commit(self.upstream, text.strip())
+
+    def update(self):
+        env = {**self.env, "WALLFORGE_REPO": self.upstream.as_uri(), "WALLFORGE_PREFIX": str(self.dest)}
+        return subprocess.run(["bash", str(UPDATE)], env=env, capture_output=True, text=True, timeout=60)
+
+    def backups(self):
+        return sorted(p for p in self.dest.parent.iterdir() if p.name.startswith("wallforge.backup-"))
+
+    def test_clean_install_fast_forwards(self):
+        self.release()
+        r = self.update()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual((self.dest / "app.txt").read_text(), "v2\n")
+        self.assertIn(f"installed from {self.dest}", r.stdout)
+        self.assertEqual(self.backups(), [])
+
+    def test_local_edit_is_kept_in_a_backup(self):
+        (self.dest / "app.txt").write_text("my fix\n")
+        self.release()
+        r = self.update()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual((self.dest / "app.txt").read_text(), "v2\n")
+        [backup] = self.backups()
+        self.assertEqual((backup / "app.txt").read_text(), "my fix\n")
+        self.assertIn(str(backup), r.stdout)
+
+    def test_local_commit_is_kept_in_a_backup(self):
+        (self.dest / "mine.txt").write_text("work\n")
+        self.commit(self.dest, "local work")
+        self.release()
+        r = self.update()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        [backup] = self.backups()
+        self.assertEqual((backup / "mine.txt").read_text(), "work\n")
+        self.assertFalse((self.dest / "mine.txt").exists())
+
+    def test_rewritten_upstream_without_local_work_is_replaced(self):
+        self.git("commit", "-q", "--amend", "-m", "v1 rewritten", cwd=self.upstream)  # e.g. a force-push
+        r = self.update()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.git("log", "-1", "--format=%s", cwd=self.dest).strip(), "v1 rewritten")
+
+    def test_unreachable_upstream_leaves_the_install_alone(self):
+        (self.dest / "app.txt").write_text("my fix\n")
+        env = {**self.env, "WALLFORGE_REPO": (self.root / "missing").as_uri(), "WALLFORGE_PREFIX": str(self.dest)}
+        r = subprocess.run(["bash", str(UPDATE)], env=env, capture_output=True, text=True, timeout=60)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertEqual((self.dest / "app.txt").read_text(), "my fix\n")
+        self.assertEqual(self.backups(), [])
+
+
+if __name__ == "__main__":
+    unittest.main()

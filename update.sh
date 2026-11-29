@@ -22,10 +22,27 @@ if [ -d "$dest/.git" ]; then
   echo "Updating $dest..."
   git -C "$dest" remote set-url origin "$REPO"
   if ! git -C "$dest" fetch -q origin "$REF" || ! git -C "$dest" merge -q --ff-only FETCH_HEAD; then
-    echo "Fast-forward failed (local changes?); downloading a fresh copy instead."
+    echo "Fast-forward failed; downloading a fresh copy instead."
     git clone -q --depth 1 --branch "$REF" "$REPO" "$tmp/src"
-    rm -rf "$dest"
-    [ -d "$tmp/src" ] && mv "$tmp/src" "$dest"
+    # Edited files or commits that are not upstream are moved aside, never deleted.
+    local_work=""
+    if [ -n "$(git -C "$dest" status --porcelain --untracked-files=no 2>/dev/null)" ]; then
+      local_work=1
+    elif git -C "$dest" rev-parse -q --verify HEAD >/dev/null && git -C "$dest" rev-parse -q --verify FETCH_HEAD >/dev/null \
+        && [ -n "$(git -C "$dest" rev-list -n 1 HEAD --not FETCH_HEAD)" ]; then
+      local_work=1
+    fi
+    old="$dest.backup-$(date +%Y%m%d-%H%M%S)"
+    mv "$dest" "$old"
+    if ! mv "$tmp/src" "$dest"; then
+      mv "$old" "$dest"
+      echo "update.sh: could not replace $dest; it is unchanged." >&2; exit 1
+    fi
+    if [ -n "$local_work" ]; then
+      echo "Your local changes are kept in $old"
+    else
+      rm -rf "$old"
+    fi
   fi
 else
   echo "Downloading $REPO ($REF)..."
