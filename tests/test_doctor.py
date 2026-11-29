@@ -74,5 +74,41 @@ class ChecksTests(unittest.TestCase):
         self.assertIn("session", labels)
 
 
+
+class ConfigCheckTests(unittest.TestCase):
+    def check(self, text):
+        import tempfile
+        from pathlib import Path
+        from unittest import mock
+
+        from wallforge import config
+        with tempfile.TemporaryDirectory() as d:
+            f = Path(d) / "config.json"
+            f.write_text(text)
+            with mock.patch.object(config, "CONFIG_FILE", f), mock.patch.object(config, "CONFIG_DIR", Path(d)):
+                result = doctor._config()
+                entries = doctor.checks()  # the whole report must survive it too
+        return result, entries
+
+    def test_valid_json_that_is_not_an_object_is_reported(self):
+        for text in ("[]", '"x"', "3", "null"):
+            with self.subTest(text=text):
+                (status, msg, raw), entries = self.check(text)
+                self.assertEqual(status, doctor.BAD)
+                self.assertIn("not a settings object", msg)
+                self.assertEqual(raw, {})
+
+    def test_non_numeric_version_is_reported(self):
+        for text in ('{"version": "6"}', '{"version": null}', '{"version": [6]}'):
+            with self.subTest(text=text):
+                (status, msg, _), _ = self.check(text)
+                self.assertEqual(status, doctor.WARN)
+                self.assertIn("version", msg)
+
+    def test_old_numeric_version_still_warns(self):
+        (status, _, _), _ = self.check('{"version": 1}')
+        self.assertEqual(status, doctor.WARN)
+
+
 if __name__ == "__main__":
     unittest.main()

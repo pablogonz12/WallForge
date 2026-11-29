@@ -102,7 +102,9 @@ class Config:
             with open(CONFIG_FILE, encoding="utf-8") as fh:
                 raw = json.load(fh)
             self.data = _merge(DEFAULTS, raw)
-            self.data["version"] = raw.get("version", 1)
+            ver = raw.get("version", 1)
+            # an unreadable version is treated as current: better than migrating settings on a guess
+            self.data["version"] = ver if isinstance(ver, int) and not isinstance(ver, bool) else DEFAULTS["version"]
         except FileNotFoundError:
             self.data = _merge(DEFAULTS, {})
         except Exception:

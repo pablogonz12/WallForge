@@ -181,5 +181,14 @@ class ConfigTest(unittest.TestCase):
         self.assertEqual((saved["outputs"], saved["window"]["w"]), ({"DP-1": {"id": "1"}}, 900))
 
 
+    def test_odd_version_or_shape_falls_back_instead_of_crashing(self):
+        for data in ({"version": "6"}, {"version": None}, {"version": [6]}, [], "x"):
+            with self.subTest(data=data):
+                self.write(data)
+                cfg = config.Config()
+                self.assertEqual(cfg.data["version"], config.DEFAULTS["version"])
+                self.assertIsInstance(cfg.data["outputs"], dict)
+
+
 if __name__ == "__main__":
     unittest.main()
