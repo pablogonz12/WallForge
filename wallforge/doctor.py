@@ -143,8 +143,12 @@ def _config() -> tuple[str, str, dict]:
         raw = json.loads(CONFIG_FILE.read_text(encoding="utf-8"))
     except Exception as e:
         return BAD, f"{CONFIG_FILE} is not valid JSON ({e}); move it aside and start again", {}
+    if not isinstance(raw, dict):
+        return BAD, f"{CONFIG_FILE} is not a settings object; move it aside and start again", {}
     ver = raw.get("version", 1)
     want = DEFAULTS.get("version", 1)
+    if not isinstance(ver, int) or isinstance(ver, bool):
+        return WARN, f"version {ver!r} at {CONFIG_FILE} is not a number; WallForge treats it as current", raw
     if ver < want:
         return WARN, f"v{ver} at {CONFIG_FILE}, written by an older WallForge (it migrates on start)", raw
     return OK, f"v{ver} at {CONFIG_FILE}", raw
