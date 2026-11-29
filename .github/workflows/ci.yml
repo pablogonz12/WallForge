@@ -42,7 +42,7 @@ jobs:
     container: archlinux:latest
     steps:
       - run: pacman -Syu --noconfirm --needed git sway grim mesa rust clang ffmpeg libva pkgconf python ttf-dejavu
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
       - name: Build the renderer
         run: cargo build --release --locked --manifest-path render/Cargo.toml
       - name: Headless Sway smoke test
