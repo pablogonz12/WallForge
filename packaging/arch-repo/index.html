@@ -30,7 +30,7 @@
   <pre><code>sudo tee /etc/pacman.d/wallforge.conf &lt;&lt;'EOF'
 [wallforge]
 SigLevel = Optional
-Server = https://pgm1207.github.io/WallForge/arch/x86_64
+Server = https://pablogonz12.github.io/WallForge/arch/x86_64
 EOF
 grep -q wallforge.conf /etc/pacman.conf || echo 'Include = /etc/pacman.d/wallforge.conf' | sudo tee -a /etc/pacman.conf</code></pre>
   <p>Then install and keep it updated like any other package:</p>

@@ -1,7 +1,7 @@
 name: Arch repo
 
 # Publishes a pacman repository to the gh-pages branch on every release:
-#   https://pgm1207.github.io/WallForge/arch/x86_64
+#   https://pablogonz12.github.io/WallForge/arch/x86_64
 # The AUR package (packaging/aur) is separate and pushed by hand.
 
 on:
