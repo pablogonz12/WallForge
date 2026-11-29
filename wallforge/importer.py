@@ -10,10 +10,13 @@ would double the disk use. Move or delete the original and the item shows as bro
 from __future__ import annotations
 
 import json
+import os
 import re
 import shutil
+import signal
 import subprocess
 import sys
+import tempfile
 import zipfile
 from pathlib import Path, PurePosixPath
 
@@ -65,7 +68,25 @@ def _new_dir(name: str) -> Path:
 
 
 def _write_project(d: Path, data: dict) -> None:
-    (d / "project.json").write_text(json.dumps(data, indent=2, ensure_ascii=False))
+    """Write project.json atomically, so a failed update leaves the previous file intact."""
+    fd, tmp = tempfile.mkstemp(dir=d, prefix=".project.", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(json.dumps(data, indent=2, ensure_ascii=False))
+        os.replace(tmp, d / "project.json")
+    except BaseException:
+        Path(tmp).unlink(missing_ok=True)
+        raise
+
+
+def _record_preview(d: Path, data: dict, preview: str | None) -> None:
+    """Optionally add a generated preview to an already written project.json; never fails the import."""
+    if not preview:
+        return
+    try:
+        _write_project(d, {**data, "preview": preview})
+    except OSError:
+        pass
 
 
 def _thumb(src: Path, dest: Path, video: bool = True) -> str | None:
@@ -82,6 +103,37 @@ def _thumb(src: Path, dest: Path, video: bool = True) -> str | None:
         if not dest.is_file() and video:  # clip shorter than 1 s
             subprocess.run([c for c in cmd if c not in ("-ss", "1")], capture_output=True, timeout=30)
         return dest.name if dest.is_file() else None
+    except Exception:
+        return None
+
+
+def _web_thumb(d: Path) -> str | None:
+    """Render only on a disposable X server, never on the user's desktop."""
+    try:
+        from . import webplayer
+        if "webkitgtk" in webplayer.available():  # screenshot mode is a normal window: layer-shell not needed
+            return None
+        xvfb = shutil.which("xvfb-run")
+        if not xvfb or not shutil.which("Xvfb"):
+            return None
+        with tempfile.TemporaryDirectory() as tmp:
+            png = Path(tmp) / "snapshot.png"
+            cmd = [xvfb, "-a", "-s", "-screen 0 960x540x24", sys.executable, "-m", "wallforge.webplayer", "--bg", str(d),
+                   "--window", "960x540", "--silent", "--screenshot", str(png)]
+            env = os.environ.copy()
+            env["GDK_BACKEND"] = "x11"
+            env.pop("WAYLAND_DISPLAY", None)
+            proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                    start_new_session=True, env=env)
+            try:
+                rc = proc.wait(timeout=15)
+            except subprocess.TimeoutExpired:
+                os.killpg(proc.pid, signal.SIGKILL)
+                proc.wait(timeout=2)
+                return None
+            if rc or not png.is_file():
+                return None
+            return _thumb(png, d / "preview.jpg", video=False)
     except Exception:
         return None
 
@@ -143,7 +195,10 @@ def import_web(path: Path) -> Path:
     try:
         shutil.copytree(src, d, dirs_exist_ok=True, symlinks=False)
         prev = next((p.name for p in d.glob("preview.*") if p.is_file()), None)
-        _write_project(d, _meta(d, {"type": "web", "file": entry, "title": src.name, "source": "Local"}, prev))
+        project = {"type": "web", "file": entry, "title": src.name, "source": "Local"}
+        _write_project(d, _meta(d, project, prev))
+        if not prev:
+            _record_preview(d, project, _web_thumb(d))
     except Exception:
         shutil.rmtree(d, ignore_errors=True)
         raise
@@ -248,11 +303,16 @@ def import_lively(path: Path) -> Path:
                 proj["file"] = "index.html"
             if not proj.get("preview") or not (d / proj["preview"]).is_file():
                 proj.pop("preview", None)
-                if proj["lively_type"] in ("video", "gif"):
+                shipped = next((p.name for p in sorted(d.glob("preview.*")) if p.is_file() and not p.is_symlink()), None)
+                if shipped:  # a package can ship preview.* without naming it in Thumbnail; never overwrite it
+                    proj["preview"] = shipped
+                elif proj["lively_type"] in ("video", "gif"):
                     p = _thumb(d / proj["file"], d / "preview.jpg")
                     if p:
                         proj["preview"] = p
             _write_project(d, proj)
+            if proj["lively_type"] in ("web", "webaudio") and not proj.get("preview"):
+                _record_preview(d, proj, _web_thumb(d))
         except Exception:
             shutil.rmtree(d, ignore_errors=True)
             raise
