@@ -3,7 +3,7 @@
 
 /// Interleaved stereo PCM is shared between voices; each voice has its own cursor.
 use std::sync::Arc;
-use std::io::Write;
+use std::io::{Read, Write};
 use ffmpeg_next as ff;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::JoinHandle;
@@ -11,14 +11,15 @@ use std::thread::JoinHandle;
 const MAX_VOICES: usize = 32;
 const MAX_COMPRESSED: usize = 16 * 1024 * 1024;
 const MAX_SAMPLES: usize = 60 * 48000 * 2;
+const TOTAL_COMPRESSED: usize = 32 * 1024 * 1024;
+const TOTAL_PCM_SAMPLES: usize = 32 * 1024 * 1024 / 2;
 
-pub struct SoundPlan(Vec<(String, Arc<[u8]>, f32, Mode)>);
+pub struct SoundPlan(Vec<(String, f32, Mode)>);
 
-pub fn prepare(vfs: &crate::pkg::Vfs, scene: &crate::scene::Scene) -> Option<SoundPlan> {
+pub fn prepare(scene: &crate::scene::Scene) -> Option<SoundPlan> {
     let silent = scene.objects.iter().filter(|o| matches!(&o.kind, crate::scene::Kind::Sound(s) if s.start_silent)).count();
     if silent > 0 { eprintln!("wallforge-render: note: {silent} start-silent sound objects need SceneScript and remain silent"); }
     let mut voices = Vec::new();
-    let mut cache: std::collections::HashMap<String, Option<Arc<[u8]>>> = std::collections::HashMap::new();
     let mut unsupported = 0;
     for object in &scene.objects {
         let crate::scene::Kind::Sound(sound) = &object.kind else { continue };
@@ -27,13 +28,7 @@ pub fn prepare(vfs: &crate::pkg::Vfs, scene: &crate::scene::Scene) -> Option<Sou
         if sound.files.len() > 1 { unsupported += 1; continue; }
         let Some(path) = sound.files.first() else { continue };
         if voices.len() >= MAX_VOICES { eprintln!("wallforge-render: note: skipped sound {path}: voice limit reached"); continue; }
-        let value = cache.entry(path.clone()).or_insert_with(|| {
-            match vfs.read(path).ok_or_else(|| "file not found".to_string()).and_then(|bytes| if bytes.len() > MAX_COMPRESSED { Err("compressed sound exceeds 16 MiB".into()) } else { Ok(bytes) }) {
-                Ok(bytes) => Some(bytes.into()),
-                Err(err) => { eprintln!("wallforge-render: note: skipped sound {path}: {err}"); None }
-            }
-        });
-        if let Some(bytes) = value { voices.push((path.clone(), bytes.clone(), sound.volume, mode)); }
+        voices.push((path.clone(), sound.volume, mode));
     }
     if unsupported > 0 { eprintln!("wallforge-render: note: {unsupported} random or multi-file sound objects are unsupported"); }
     if voices.is_empty() { None } else { Some(SoundPlan(voices)) }
@@ -76,31 +71,43 @@ impl PcmSink for Pulse {
     }
 }
 
-pub struct Player { paused: Arc<AtomicBool>, stop: Arc<AtomicBool>, thread: Option<JoinHandle<()>> }
+type PauseReply = std::sync::mpsc::SyncSender<Result<(), String>>;
+pub struct Player { paused: Arc<AtomicBool>, stop: Arc<AtomicBool>, pauses: std::sync::mpsc::SyncSender<PauseReply>, thread: Option<JoinHandle<()>> }
 impl Player {
-    pub fn start(plan: SoundPlan, volume: u32) -> Option<Self> {
-        let paused = Arc::new(AtomicBool::new(false));
+    pub fn start(plan: SoundPlan, vfs: crate::pkg::Vfs, volume: u32, initially_paused: bool) -> Option<Self> {
+        let paused = Arc::new(AtomicBool::new(initially_paused));
         let stop = Arc::new(AtomicBool::new(false));
         let (p, s) = (paused.clone(), stop.clone());
+        let (pauses, requests) = std::sync::mpsc::sync_channel::<PauseReply>(1);
         let thread = std::thread::Builder::new().name("scene-audio".into()).spawn(move || {
             let mut mixer = Mixer::new();
             let mut cache: std::collections::HashMap<String, Option<Arc<[i16]>>> = std::collections::HashMap::new();
-            for (path, bytes, gain, mode) in plan.0 {
+            let mut compressed = 0usize;
+            let mut samples = 0usize;
+            for (path, gain, mode) in plan.0 {
                 if s.load(Ordering::SeqCst) { return; }
-                let decoded = cache.entry(path.clone()).or_insert_with(|| match decode(&bytes) {
-                    Ok(pcm) => Some(pcm),
+                let decoded = cache.entry(path.clone()).or_insert_with(|| match vfs.read_bounded(&path, MAX_COMPRESSED.min(TOTAL_COMPRESSED - compressed)).and_then(|bytes| {
+                    compressed += bytes.len();
+                    decode_limited(&bytes, (TOTAL_PCM_SAMPLES - samples).min(MAX_SAMPLES), &s)
+                }) {
+                    Ok(pcm) => { samples += pcm.len(); Some(pcm) },
                     Err(e) => { eprintln!("wallforge-render: note: skipped sound {path}: {e}"); None }
                 });
                 if let Some(pcm) = decoded { mixer.add(pcm.clone(), gain, mode); }
             }
             if mixer.voices.is_empty() || s.load(Ordering::SeqCst) { return; }
-            while p.load(Ordering::SeqCst) && !s.load(Ordering::SeqCst) { std::thread::park_timeout(std::time::Duration::from_secs(2)); }
+            while p.load(Ordering::SeqCst) && !s.load(Ordering::SeqCst) {
+                // No Pulse stream exists yet, so there is nothing to flush.
+                while let Ok(reply) = requests.try_recv() { let _ = reply.send(Ok(())); }
+                std::thread::park_timeout(std::time::Duration::from_secs(2));
+            }
             if s.load(Ordering::SeqCst) { return; }
             let mut run = || -> Result<(), String> {
                 let mut sink = Pulse::open()?;
                 let gain = (volume.min(100) as f32 / 100.0).powi(2);
                 let start = std::time::Instant::now();
                 while !s.load(Ordering::SeqCst) {
+                    service_pauses(&requests, &mut mixer, start.elapsed().as_millis() as u64, &mut sink)?;
                     let is_paused = p.load(Ordering::SeqCst);
                     mixer.set_paused(is_paused, start.elapsed().as_millis() as u64, &mut sink)?;
                     if is_paused { std::thread::park_timeout(std::time::Duration::from_secs(2)); continue; }
@@ -111,11 +118,18 @@ impl Player {
             };
             if let Err(e) = run() { eprintln!("wallforge-render: note: scene audio disabled: {e}"); }
         }).ok()?;
-        Some(Self { paused, stop, thread: Some(thread) })
+        Some(Self { paused, stop, pauses, thread: Some(thread) })
     }
     pub fn set_paused(&self, value: bool) {
         self.paused.store(value, Ordering::SeqCst);
         if let Some(t) = &self.thread { t.thread().unpark(); }
+    }
+    fn pause_and_wait(&self) -> Result<(), String> {
+        self.paused.store(true, Ordering::SeqCst);
+        let (reply, result) = std::sync::mpsc::sync_channel(1);
+        self.pauses.send(reply).map_err(|_| "audio worker unavailable".to_string())?;
+        if let Some(t) = &self.thread { t.thread().unpark(); }
+        result.recv().map_err(|_| "audio worker stopped before flush".to_string())?
     }
 }
 impl Drop for Player {
@@ -125,28 +139,80 @@ impl Drop for Player {
     }
 }
 
-/// Private, unique temporary file; removed on every return path, including decode errors.
-struct TempAudio(std::path::PathBuf);
-impl Drop for TempAudio {
-    fn drop(&mut self) { let _ = std::fs::remove_file(&self.0); }
+/// Construct the internal helper command without reading scene files.
+pub(crate) fn helper_command(args: &crate::Args) -> std::io::Result<std::process::Command> {
+    let mut command = std::process::Command::new(std::env::current_exe()?);
+    command.arg("--scene-audio-helper").arg("--bg").arg(&args.bg)
+        .arg("--volume").arg(args.volume.to_string());
+    if let Some(path) = &args.assets_dir { command.arg("--assets-dir").arg(path); }
+    for (key, value) in &args.props {
+        command.arg("--set-property").arg(format!("{key}={value}"));
+    }
+    Ok(command)
+}
+
+/// Pause/hide ACK means the Pulse flush succeeded, not that the device is silent.
+/// The supervisor must kill a helper stuck in an audio operation.
+pub(crate) fn helper_main(args: &crate::Args) {
+    use std::os::fd::FromRawFd;
+    let fd = unsafe { libc::dup(libc::STDIN_FILENO) };
+    if fd < 0 { eprintln!("wallforge-render: note: scene audio helper has no control socket"); return; }
+    let mut control = unsafe { std::os::unix::net::UnixStream::from_raw_fd(fd) };
+    let (vfs, scene) = match crate::scene_run::load_audio_scene(&args.bg, args.assets_dir.clone(), &args.props) {
+        Ok(scene) => scene,
+        Err(e) => { eprintln!("wallforge-render: note: scene audio helper load failed: {e}"); return; }
+    };
+    let mut player = prepare(&scene).and_then(|plan| Player::start(plan, vfs, args.volume, true));
+    let mut command = [0u8; 1];
+    while control.read_exact(&mut command).is_ok() {
+        match command[0] {
+            b'p' | b'h' => {
+                if let Err(e) = pause_player(player.as_ref()) {
+                    eprintln!("wallforge-render: note: scene audio pause failed: {e}");
+                    let _ = control.write_all(b"e");
+                    break;
+                }
+            },
+            b'r' => if let Some(player) = &player { player.set_paused(false); },
+            b'q' => {
+                // This may stall; a supervising parent must enforce a deadline.
+                drop(player.take());
+                let _ = control.write_all(b"q");
+                return;
+            }
+            _ => break,
+        }
+        if control.write_all(&command).is_err() { break; }
+    }
+}
+
+fn pause_player(player: Option<&Player>) -> Result<(), String> {
+    match player { Some(player) => player.pause_and_wait(), None => Ok(()) }
 }
 
 fn decode(bytes: &[u8]) -> Result<Arc<[i16]>, String> {
-    if bytes.len() > MAX_COMPRESSED { return Err("compressed sound exceeds 16 MiB".into()); }
-    ff::init().map_err(|e| e.to_string())?;
-    let dir = std::env::var_os("XDG_RUNTIME_DIR").map(std::path::PathBuf::from).unwrap_or_else(std::env::temp_dir);
-    use std::os::unix::ffi::OsStrExt;
+    decode_limited(bytes, MAX_SAMPLES, &AtomicBool::new(false))
+}
+
+fn anonymous_audio(bytes: &[u8]) -> Result<std::fs::File, String> {
     use std::os::fd::FromRawFd;
-    let template = dir.join("wallforge-audio-XXXXXX");
-    let mut name = std::ffi::CString::new(template.as_os_str().as_bytes()).map_err(|e| e.to_string())?.into_bytes_with_nul();
-    let fd = unsafe { libc::mkstemp(name.as_mut_ptr().cast()) };
-    if fd < 0 { return Err(format!("temporary sound file: {}", std::io::Error::last_os_error())); }
-    let path = std::path::PathBuf::from(std::ffi::OsStr::from_bytes(&name[..name.len() - 1]));
-    let tmp = TempAudio(path);
+    let fd = unsafe { libc::memfd_create(c"wallforge-audio".as_ptr(), libc::MFD_CLOEXEC) };
+    if fd < 0 { return Err(format!("anonymous sound file: {}", std::io::Error::last_os_error())); }
     let mut file = unsafe { std::fs::File::from_raw_fd(fd) };
     file.write_all(bytes).map_err(|e| e.to_string())?;
-    drop(file);
-    let mut input = ff::format::input(&tmp.0).map_err(|e| e.to_string())?;
+    Ok(file)
+}
+
+fn decode_limited(bytes: &[u8], limit: usize, stop: &AtomicBool) -> Result<Arc<[i16]>, String> {
+    if stop.load(Ordering::SeqCst) { return Err("cancelled".into()); }
+    if bytes.len() > MAX_COMPRESSED { return Err("compressed sound exceeds 16 MiB".into()); }
+    ff::init().map_err(|e| e.to_string())?;
+    // An anonymous file survives while FFmpeg opens it, but cannot be left behind
+    // if a future supervised decoder process is killed during a blocking call.
+    use std::os::fd::AsRawFd;
+    let file = anonymous_audio(bytes)?;
+    let path = std::path::PathBuf::from(format!("/proc/self/fd/{}", file.as_raw_fd()));
+    let mut input = ff::format::input(&path).map_err(|e| e.to_string())?;
     let stream = input.streams().best(ff::media::Type::Audio).ok_or("no audio stream")?;
     let idx = stream.index();
     let mut decoder = ff::codec::context::Context::from_parameters(stream.parameters()).map_err(|e| e.to_string())?.decoder().audio().map_err(|e| e.to_string())?;
@@ -156,6 +222,7 @@ fn decode(bytes: &[u8]) -> Result<Arc<[i16]>, String> {
     let mut out;
     let mut eof_sent = false;
     loop {
+        if stop.load(Ordering::SeqCst) { return Err("cancelled".into()); }
         match decoder.receive_frame(&mut frame) {
             Ok(()) => {
                 if frame.rate() == 0 { return Err("invalid sample rate".into()); }
@@ -168,7 +235,7 @@ fn decode(bytes: &[u8]) -> Result<Arc<[i16]>, String> {
                 if cap > MAX_SAMPLES / 2 { return Err("decoded sound exceeds 60 seconds".into()); }
                 out = ff::frame::Audio::new(ff::format::Sample::I16(ff::format::sample::Type::Packed), cap, ff::ChannelLayout::STEREO);
                 resampler.as_mut().unwrap().run(&frame, &mut out).map_err(|e| e.to_string())?;
-                append_pcm(&mut pcm, &out)?;
+                append_pcm(&mut pcm, &out, limit)?;
             }
             Err(ff::Error::Other { errno }) if errno == libc::EAGAIN && !eof_sent => {
                 let mut packet = ff::Packet::empty();
@@ -184,19 +251,20 @@ fn decode(bytes: &[u8]) -> Result<Arc<[i16]>, String> {
     }
     if let Some(sw) = resampler.as_mut() {
         loop {
+            if stop.load(Ordering::SeqCst) { return Err("cancelled".into()); }
             let mut tail = ff::frame::Audio::new(ff::format::Sample::I16(ff::format::sample::Type::Packed), 8192, ff::ChannelLayout::STEREO);
             sw.flush(&mut tail).map_err(|e| e.to_string())?;
             if tail.samples() == 0 { break; }
-            append_pcm(&mut pcm, &tail)?;
+            append_pcm(&mut pcm, &tail, limit)?;
         }
     }
     if pcm.is_empty() { return Err("sound has no decoded samples".into()); }
     Ok(pcm.into())
 }
 
-fn append_pcm(pcm: &mut Vec<i16>, frame: &ff::frame::Audio) -> Result<(), String> {
+fn append_pcm(pcm: &mut Vec<i16>, frame: &ff::frame::Audio, limit: usize) -> Result<(), String> {
     let n = frame.samples().checked_mul(2).ok_or("sound too long")?;
-    if n > MAX_SAMPLES.saturating_sub(pcm.len()) { return Err("decoded sound exceeds 60 seconds".into()); }
+    if n > limit.saturating_sub(pcm.len()) { return Err("decoded sound exceeds 60 seconds or aggregate PCM budget".into()); }
     pcm.extend(frame.data(0)[..n * 2].chunks_exact(2).map(|b| i16::from_le_bytes([b[0], b[1]])));
     Ok(())
 }
@@ -215,6 +283,20 @@ trait PcmSink {
     type Error;
     fn write(&mut self, samples: &[i16]) -> Result<(), Self::Error>;
     fn flush(&mut self) -> Result<(), Self::Error>;
+}
+
+fn service_pauses<S: PcmSink<Error = String>>(
+    requests: &std::sync::mpsc::Receiver<PauseReply>,
+    mixer: &mut Mixer,
+    now: u64,
+    sink: &mut S,
+) -> Result<(), String> {
+    while let Ok(reply) = requests.try_recv() {
+        let result = mixer.set_paused(true, now, sink);
+        let _ = reply.send(result.clone());
+        result?;
+    }
+    Ok(())
 }
 
 /// `now` is supplied by the caller, making pause accounting independent of wall-clock tests.
@@ -276,19 +358,95 @@ impl Mixer {
 mod tests {
     use super::*;
 
+    struct FlushSink {
+        error: bool,
+        gate: Option<std::sync::mpsc::Receiver<()>>,
+        entered: Option<std::sync::mpsc::SyncSender<()>>,
+        flushes: usize,
+    }
+    impl PcmSink for FlushSink {
+        type Error = String;
+        fn write(&mut self, _: &[i16]) -> Result<(), String> { Ok(()) }
+        fn flush(&mut self) -> Result<(), String> {
+            self.flushes += 1;
+            if let Some(entered) = self.entered.take() { entered.send(()).unwrap(); }
+            if let Some(gate) = self.gate.take() { gate.recv().unwrap(); }
+            if self.error { Err("fake flush failed".into()) } else { Ok(()) }
+        }
+    }
+
+    #[test]
+    fn pause_ack_follows_flush_and_propagates_failure() {
+        assert!(pause_player(None).is_ok());
+        for fail in [false, true] {
+            let mut mixer = Mixer::new();
+            let mut sink = FlushSink { error: fail, gate: None, entered: None, flushes: 0 };
+            mixer.set_paused(false, 0, &mut sink).unwrap();
+            let (tx, rx) = std::sync::mpsc::sync_channel(1);
+            let (reply, result) = std::sync::mpsc::sync_channel(1);
+            tx.send(reply).unwrap();
+            assert_eq!(service_pauses(&rx, &mut mixer, 1, &mut sink).is_err(), fail);
+            assert_eq!(result.recv().unwrap().is_err(), fail);
+            assert_eq!(sink.flushes, 1);
+            assert!(mixer.paused);
+        }
+    }
+
+    #[test]
+    fn stalled_flush_does_not_ack_until_released() {
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        let (reply, result) = std::sync::mpsc::sync_channel(1);
+        let (gate, wait) = std::sync::mpsc::sync_channel(1);
+        let (entered, entered_rx) = std::sync::mpsc::sync_channel(1);
+        let thread = std::thread::spawn(move || {
+            let mut mixer = Mixer::new();
+            let mut sink = FlushSink { error: false, gate: Some(wait), entered: Some(entered), flushes: 0 };
+            mixer.set_paused(false, 0, &mut sink).unwrap();
+            service_pauses(&rx, &mut mixer, 1, &mut sink).unwrap();
+        });
+        tx.send(reply).unwrap();
+        entered_rx.recv().unwrap();
+        assert!(matches!(result.recv_timeout(std::time::Duration::from_millis(50)), Err(std::sync::mpsc::RecvTimeoutError::Timeout)));
+        gate.send(()).unwrap();
+        assert!(result.recv_timeout(std::time::Duration::from_secs(2)).unwrap().is_ok());
+        thread.join().unwrap();
+    }
+
+    #[test]
+    fn audio_backing_has_no_named_file() {
+        use std::os::fd::AsRawFd;
+        let file = anonymous_audio(b"sound").unwrap();
+        let path = format!("/proc/self/fd/{}", file.as_raw_fd());
+        let target = std::fs::read_link(&path).unwrap();
+        assert!(target.to_string_lossy().starts_with("/memfd:wallforge-audio"));
+        assert_eq!(std::fs::read(path).unwrap(), b"sound");
+    }
+
     #[test]
     fn hidden_sounds_are_not_prepared() {
         let dir = std::env::temp_dir().join(format!("wf-sound-hidden-{}", std::process::id()));
         crate::testgen::make(&dir, true).unwrap();
-        let vfs = crate::pkg::Vfs::open(&dir, Some(dir.join("no-assets"))).unwrap();
         let props = crate::scene::Props::load(&serde_json::json!({"general":{"properties":{"show":{"value":false}}}}), &[]);
         let scene = crate::scene::parse(&serde_json::json!({"general":{"orthogonalprojection":{"width":1,"height":1}}, "objects":[
             {"id":1,"sound":["sounds/tone.wav"],"visible":false},
             {"id":2,"sound":["sounds/tone.wav"],"visible":{"user":"show","value":true}},
             {"id":3,"sound":["sounds/tone.wav"]}
         ]}), &props).unwrap();
-        let plan = prepare(&vfs, &scene).unwrap();
+        let plan = prepare(&scene).unwrap();
         assert_eq!(plan.0.len(), 1);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn reloading_scene_applies_sound_visibility_overrides() {
+        let dir = std::env::temp_dir().join(format!("wf-sound-reload-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("project.json"), r#"{"file":"scene.json","general":{"properties":{"show":{"value":false}}}}"#).unwrap();
+        std::fs::write(dir.join("scene.json"), r#"{"general":{"orthogonalprojection":{"width":1,"height":1}},"objects":[{"id":1,"sound":["missing.wav"],"visible":{"user":"show","value":false}}]}"#).unwrap();
+        let (_, hidden) = crate::scene_run::load_scene(&dir, None, &[]).unwrap();
+        assert!(prepare(&hidden).is_none());
+        let (_, shown) = crate::scene_run::load_audio_scene(&dir, None, &[("show".into(), "true".into())]).unwrap();
+        assert_eq!(prepare(&shown).unwrap().0.len(), 1);
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -306,6 +464,8 @@ mod tests {
         let pcm = decode(&wav).unwrap();
         assert_eq!(pcm.len(), 9600);
         assert!(pcm.iter().any(|s| *s != 0));
+        assert!(decode_limited(&wav, 100, &AtomicBool::new(false)).unwrap_err().contains("budget"));
+        assert!(decode_limited(&wav, MAX_SAMPLES, &AtomicBool::new(true)).unwrap_err().contains("cancelled"));
         assert!(decode(&vec![0; MAX_COMPRESSED + 1]).unwrap_err().contains("16 MiB"));
         assert!(decode(b"not audio").is_err());
     }
@@ -358,5 +518,11 @@ mod tests {
         m.set_paused(false, 0, &mut sink).unwrap();
         m.render(1, 0.5, &mut sink).unwrap();
         assert_eq!(sink.writes[0], [800, -800]);
+    }
+
+    #[test]
+    #[ignore = "requires an isolated environment with an unavailable Pulse server"]
+    fn unavailable_pulse_server_fails_cleanly() {
+        assert!(Pulse::open().is_err());
     }
 }

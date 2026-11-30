@@ -83,16 +83,24 @@ Exit code 3 continues to mean an unrenderable scene; a renderable scene with omi
 
 ### Scene sound objects
 
-Visible `loop` sounds play continuously; `single` sounds play once. Both use
-the first file; objects containing multiple files and `random` playback are
-currently skipped with a note. Objects with `startsilent: true` remain silent
-because their triggers require SceneScript; one note reports their count.
-Hidden objects are silent. Scene sounds share one Pulse stream, obey `--silent`
-and `--volume`, and pause with the wallpaper. Hidden preloaded wallpapers do
-not play until shown. Files are limited to 16 MiB compressed and 60 seconds
-decoded; at most 32 voices are used. Failures are logged and skipped. Decoding
-uses a private temporary file in `XDG_RUNTIME_DIR` (or the system temporary
-directory) that is deleted after decoding.
+Scene sound playback is currently **disabled by default** pending review and
+integration testing of its isolated helper. The candidate supports visible
+`loop` and `single` sounds; random and multi-file objects and SceneScript
+triggers remain unsupported.
+
+The helper rejects package archives larger than 128 MiB before reading them;
+the normal renderer's package loading is unchanged. A helper can therefore
+hold a second package copy up to that limit, plus parser, scene and decoder
+allocations; project and loose scene JSON reads are not covered by this limit.
+Individual compressed sounds are limited to 16 MiB, cumulative
+compressed input to 32 MiB, retained PCM to 32 MiB, and voices to 32. Decoding
+uses an anonymous memory-backed file, not a named temporary file.
+
+Pause is not an atomic guarantee of silence: it can race a resume already sent
+to the helper, and the server or device may have buffered samples. The
+supervisor checks state at roughly 20 ms intervals and requests a flush, with a
+2 s timeout before killing a stalled helper; scheduler delays, blocking kernel
+operations and device buffering mean those are not universal timing bounds.
 
 For a synthetic audio fixture, use `--make-test-scene DIR --with-tone`; the
 default generated scene is unchanged.

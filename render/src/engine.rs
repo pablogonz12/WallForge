@@ -354,7 +354,7 @@ mod bloom_gl_tests {
                 let j = serde_json::json!({"general":{"orthogonalprojection":{"width":64,"height":64},"clearcolor":"0 0 0.25","bloom":bloom,"bloomstrength":1},"objects":objects});
                 let scn = scene::parse(&j, &scene::Props::default()).unwrap();
                 let pkg = crate::pkg::Pkg::parse(crate::pkg::build(&files)).unwrap();
-                Engine::new(Vfs { pkg: Some(pkg), dir: std::path::PathBuf::new(), assets: None }, scn, (64, 64), Scaling::Fit).unwrap()
+                Engine::new(Vfs { pkg: Some(pkg.into()), dir: std::path::PathBuf::new(), assets: None }, scn, (64, 64), Scaling::Fit).unwrap()
             };
             let pixels = |e: &mut Engine| {
                 e.draw().unwrap();
