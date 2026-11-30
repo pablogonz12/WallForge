@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# Headless Sway smoke test for wallforge-render's background layer surface.
-# Requires sway, grim, ffmpeg, python3, Mesa EGL/GLES and a built renderer.
+# Headless wlroots smoke test for wallforge-render's background layer surface.
+# SMOKE_COMPOSITOR picks the compositor: sway (default), labwc or wayfire.
+# Requires that compositor, grim, ffmpeg, python3, Mesa EGL/GLES and a built renderer.
 # Usage: tools/smoke-wlroots.sh /path/to/wallforge-render [--force]
 # Run as a non-root user, preferably in a disposable container. Starts its own
 # compositor and never connects to the current session. --force acknowledges
@@ -17,7 +18,9 @@ fi
 if [[ $(id -u) == 0 ]]; then echo 'Run as a non-root user.' >&2; exit 2; fi
 renderer=$(realpath "$1")
 [[ -x $renderer ]] || { echo 'Renderer is not executable.' >&2; exit 2; }
-for cmd in sway grim ffmpeg python3 timeout; do command -v "$cmd" >/dev/null || { echo "Missing $cmd" >&2; exit 2; }; done
+comp=${SMOKE_COMPOSITOR:-sway}
+case $comp in sway|labwc|wayfire) ;; *) echo "SMOKE_COMPOSITOR must be sway, labwc or wayfire" >&2; exit 2;; esac
+for cmd in "$comp" grim ffmpeg python3 timeout; do command -v "$cmd" >/dev/null || { echo "Missing $cmd" >&2; exit 2; }; done
 work=$(mktemp -d)
 logs=${SMOKE_LOG_DIR:-$work/logs}
 mkdir -p "$logs" "$work/runtime" "$work/home"
@@ -38,19 +41,31 @@ trap cleanup EXIT
 export HOME="$work/home" XDG_CONFIG_HOME="$work/home/config" XDG_RUNTIME_DIR="$work/runtime"
 export WLR_BACKENDS=headless WLR_LIBINPUT_NO_DEVICES=1 WLR_RENDERER=pixman LIBGL_ALWAYS_SOFTWARE=1
 unset WAYLAND_DISPLAY DISPLAY SWAYSOCK
-cat > "$work/sway.conf" <<'CONFIG'
+export WLR_HEADLESS_OUTPUTS=1
+case $comp in
+sway)
+    cat > "$work/sway.conf" <<'CONFIG'
 xwayland disable
 output HEADLESS-1 resolution 640x480
 seat seat0 fallback true
 CONFIG
-sway --unsupported-gpu -c "$work/sway.conf" -d >"$logs/sway.log" 2>&1 & spid=$!
+    sway --unsupported-gpu -c "$work/sway.conf" -d >"$logs/sway.log" 2>&1 & spid=$! ;;
+labwc)
+    mkdir -p "$work/labwc"
+    printf '<?xml version="1.0"?>\n<labwc_config><core><xwaylandPersistence>no</xwaylandPersistence></core></labwc_config>\n' \
+        > "$work/labwc/rc.xml"
+    labwc -C "$work/labwc" -d >"$logs/labwc.log" 2>&1 & spid=$! ;;
+wayfire)
+    printf '[core]\nxwayland = false\nplugins = \n' > "$work/wayfire.ini"
+    wayfire -c "$work/wayfire.ini" -d >"$logs/wayfire.log" 2>&1 & spid=$! ;;
+esac
 for ((i=0; i<100; i++)); do
     socket=$(find "$XDG_RUNTIME_DIR" -maxdepth 1 -type s -name 'wayland-*' -print -quit)
     [[ -z $socket ]] || break
-    kill -0 "$spid" 2>/dev/null || { echo "Sway failed; see $logs/sway.log" >&2; exit 1; }
+    kill -0 "$spid" 2>/dev/null || { echo "$comp failed; see $logs/$comp.log" >&2; exit 1; }
     sleep 0.1
 done
-[[ -n ${socket:-} ]] || { echo "Sway startup timed out; see $logs/sway.log" >&2; exit 1; }
+[[ -n ${socket:-} ]] || { echo "$comp startup timed out; see $logs/$comp.log" >&2; exit 1; }
 export WAYLAND_DISPLAY=${socket##*/}
 grim -o HEADLESS-1 "$logs/before.png"
 "$renderer" --make-test-scene "$work/scene" >"$logs/scene-gen.log" 2>&1
@@ -84,7 +99,7 @@ ffmpeg -v error -y -i "$logs/before.png" -f rawvideo -pix_fmt rgb24 "$work/befor
 check scene "$work/scene"
 check video "$work/video.mp4" --software
 if [[ -n ${SMOKE_LOG_DIR:-} ]]; then
-    echo "Sway headless scene and video passed. Logs: $logs"
+    echo "$comp headless scene and video passed. Logs: $logs"
 else
-    echo 'Sway headless scene and video passed (temporary logs will be removed).'
+    echo "$comp headless scene and video passed (temporary logs will be removed)."
 fi

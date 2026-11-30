@@ -36,21 +36,27 @@ jobs:
         run: cargo test --release --manifest-path render/Cargo.toml
 
   wlroots-smoke:
-    # A private headless Sway (pixman, no GPU): the renderer must draw a scene and a video on the background layer
-    # and exit cleanly on SIGTERM. See tools/smoke-wlroots.sh.
+    # A private headless wlroots compositor (pixman, no GPU): the renderer must draw a scene and a video on the
+    # background layer and exit cleanly on SIGTERM. See tools/smoke-wlroots.sh.
     runs-on: ubuntu-latest
     container: archlinux:latest
+    strategy:
+      fail-fast: false
+      matrix:
+        compositor: [sway, labwc, wayfire]
     steps:
-      - run: pacman -Syu --noconfirm --needed git sway grim mesa rust clang ffmpeg libva pkgconf python ttf-dejavu
+      - run: pacman -Syu --noconfirm --needed git ${{ matrix.compositor }} grim mesa rust clang ffmpeg libva pkgconf python ttf-dejavu
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
       - name: Build the renderer
         run: cargo build --release --locked --manifest-path render/Cargo.toml
-      - name: Headless Sway smoke test
+      - name: Headless ${{ matrix.compositor }} smoke test
+        env:
+          COMPOSITOR: ${{ matrix.compositor }}
         run: |
-          setcap -r /usr/bin/sway || true  # file capabilities are refused inside the container
+          setcap -r "/usr/bin/$COMPOSITOR" || true  # file capabilities are refused inside the container
           useradd -m tester
           chmod -R a+rX "$GITHUB_WORKSPACE"
-          su tester -s /bin/bash -c "SMOKE_LOG_DIR=/tmp/smoke-logs '$GITHUB_WORKSPACE/tools/smoke-wlroots.sh' '$GITHUB_WORKSPACE/render/target/release/wallforge-render'"
+          su tester -s /bin/bash -c "SMOKE_COMPOSITOR='$COMPOSITOR' SMOKE_LOG_DIR=/tmp/smoke-logs '$GITHUB_WORKSPACE/tools/smoke-wlroots.sh' '$GITHUB_WORKSPACE/render/target/release/wallforge-render'"
       - name: Logs
         if: failure()
         run: tail -n 40 /tmp/smoke-logs/*.log || true
