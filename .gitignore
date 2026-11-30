@@ -5,3 +5,4 @@ __pycache__/
 wallforge/_build.py
 render/target
 dist/
+golden-output/
