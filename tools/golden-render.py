@@ -6,7 +6,7 @@ import subprocess
 import tempfile
 from pathlib import Path
 
-from PIL import Image, ImageChops, ImageEnhance
+from PIL import Image, ImageChops
 
 ROOT = Path(__file__).resolve().parent.parent
 REFERENCE = ROOT / "tests/golden/scene.png"
@@ -50,7 +50,7 @@ def main():
               f"pixels above 3={bad}/{pixels}")
         if mean > 0.1 or bad > pixels * 0.001:
             diff_path = output / "scene-diff.png"
-            ImageEnhance.Contrast(diff).enhance(4).save(diff_path)
+            diff.point(lambda v: min(255, v * 4)).save(diff_path)  # 4x the per-channel difference
             raise SystemExit(f"FAIL: visual regression; 4x diff: {diff_path}")
         print("PASS: visual regression check")
 
