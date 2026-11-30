@@ -60,8 +60,9 @@ impl Pkg {
 fn norm(n: &str) -> String { n.replace('\\', "/").trim_start_matches('/').to_lowercase() }
 
 /// Layered lookup. Names are case-insensitive inside the pkg (WE content is Windows-authored).
+#[derive(Clone)]
 pub struct Vfs {
-    pub pkg: Option<Pkg>,
+    pub pkg: Option<std::sync::Arc<Pkg>>,
     pub dir: PathBuf,
     pub assets: Option<PathBuf>,
 }
@@ -76,9 +77,32 @@ pub fn detect_assets_dir() -> Option<PathBuf> {
 impl Vfs {
     pub fn open(dir: &Path, assets: Option<PathBuf>) -> Result<Vfs, String> {
         let pkg = match std::fs::read(dir.join("scene.pkg")).or_else(|_| std::fs::read(dir.join("gifscene.pkg"))) {
-            Ok(d) => Some(Pkg::parse(d)?),
+            Ok(d) => Some(std::sync::Arc::new(Pkg::parse(d)?)),
             Err(_) => None,
         };
+        Ok(Vfs { pkg, dir: dir.to_path_buf(), assets: assets.or_else(detect_assets_dir) })
+    }
+    /// Audio helper only: do not duplicate arbitrarily large package archives.
+    /// PKGV entries are raw slices; this parser does not decompress the archive.
+    pub fn open_audio(dir: &Path, assets: Option<PathBuf>, limit: usize) -> Result<Vfs, String> {
+        use std::io::Read;
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut pkg = None;
+        for name in ["scene.pkg", "gifscene.pkg"] {
+            let file = match std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NONBLOCK).open(dir.join(name)) {
+                Ok(file) => file,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(format!("audio package {name}: {e}")),
+            };
+            let meta = file.metadata().map_err(|e| format!("audio package {name}: {e}"))?;
+            if !meta.is_file() { return Err(format!("audio package {name}: not a regular file")); }
+            if meta.len() > limit as u64 { return Err(format!("audio package {name} exceeds {limit} byte limit")); }
+            let mut data = Vec::new();
+            file.take(limit as u64 + 1).read_to_end(&mut data).map_err(|e| format!("audio package {name}: {e}"))?;
+            if data.len() > limit { return Err(format!("audio package {name} exceeds {limit} byte limit")); }
+            pkg = Some(std::sync::Arc::new(Pkg::parse(data)?));
+            break;
+        }
         Ok(Vfs { pkg, dir: dir.to_path_buf(), assets: assets.or_else(detect_assets_dir) })
     }
     fn from_disk(root: &Path, name: &str) -> Option<Vec<u8>> {
@@ -100,6 +124,40 @@ impl Vfs {
         if let Some(d) = Self::from_disk(&self.dir, name) { return Some(d); }
         if let Some(a) = &self.assets { if let Some(d) = Self::from_disk(a, name) { return Some(d); } }
         None
+    }
+    /// Read at most `limit` bytes, preserving package/directory/assets precedence.
+    pub fn read_bounded(&self, name: &str, limit: usize) -> Result<Vec<u8>, String> {
+        use std::io::Read;
+        use std::os::unix::fs::OpenOptionsExt;
+        if let Some(data) = self.pkg.as_ref().and_then(|p| p.get(name)) {
+            return if data.len() > limit { Err("sound byte budget exceeded".into()) } else { Ok(data.to_vec()) };
+        }
+        let rel = name.replace('\\', "/");
+        let rel = rel.trim_start_matches('/');
+        if rel.split('/').any(|c| c == "..") { return Err("invalid path".into()); }
+        for root in std::iter::once(&self.dir).chain(self.assets.iter()) {
+            let direct = root.join(rel);
+            let path = if direct.exists() { Some(direct) } else {
+                let mut cur = root.clone();
+                let mut found = true;
+                for comp in rel.split('/') {
+                    let entry = std::fs::read_dir(&cur).ok().and_then(|it| it.flatten().find(|e| e.file_name().to_string_lossy().to_lowercase() == comp.to_lowercase()));
+                    if let Some(entry) = entry { cur = entry.path(); } else { found = false; break; }
+                }
+                found.then_some(cur)
+            };
+            if let Some(path) = path {
+                let metadata = std::fs::metadata(&path).map_err(|e| e.to_string())?;
+                if !metadata.is_file() { return Err("not a regular file".into()); }
+                if metadata.len() > limit as u64 { return Err("sound byte budget exceeded".into()); }
+                let file = std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NONBLOCK).open(path).map_err(|e| e.to_string())?;
+                if !file.metadata().map_err(|e| e.to_string())?.is_file() { return Err("not a regular file".into()); }
+                let mut data = Vec::new();
+                file.take(limit as u64 + 1).read_to_end(&mut data).map_err(|e| e.to_string())?;
+                return if data.len() > limit { Err("sound byte budget exceeded".into()) } else { Ok(data) };
+            }
+        }
+        Err("file not found".into())
     }
     pub fn read_str(&self, name: &str) -> Option<String> { self.read(name).map(|d| String::from_utf8_lossy(&d).into_owned()) }
     pub fn read_json(&self, name: &str) -> Option<serde_json::Value> {
@@ -141,6 +199,35 @@ mod tests {
         d.truncate(d.len() - 4);
         assert!(Pkg::parse(d).is_err());
         assert!(Pkg::parse(vec![4, 0, 0, 0, b'X', b'X', b'X', b'X', 0, 0, 0, 0]).is_err());
+    }
+    #[test]
+    fn bounded_reads_respect_layers_and_limits() {
+        let dir = std::env::temp_dir().join(format!("wf-bounded-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("Disk.WAV"), [1, 2, 3, 4]).unwrap();
+        let vfs = Vfs { pkg: Some(std::sync::Arc::new(Pkg::parse(build(&[("pkg.wav", vec![5; 5])])).unwrap())), dir: dir.clone(), assets: None };
+        assert_eq!(vfs.read_bounded("disk.wav", 4).unwrap(), [1, 2, 3, 4]);
+        assert!(vfs.read_bounded("disk.wav", 3).is_err());
+        assert!(vfs.read_bounded("pkg.wav", 4).is_err());
+        assert_eq!(vfs.read_bounded("pkg.wav", 5).unwrap().len(), 5);
+        assert!(vfs.read_bounded("../disk.wav", 10).is_err());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+    #[test]
+    fn audio_package_limit_rejects_oversized_and_sparse_files() {
+        let dir = std::env::temp_dir().join(format!("wf-audio-pkg-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("scene.pkg");
+        let archive = build(&[("scene.json", vec![b'x'; 256])]);
+        std::fs::write(&path, &archive).unwrap();
+        assert!(Vfs::open_audio(&dir, None, 128).err().unwrap().contains("exceeds"));
+        assert!(Vfs::open(&dir, None).unwrap().pkg.is_some());
+        assert!(Vfs::open_audio(&dir, None, archive.len()).unwrap().pkg.is_some());
+        let file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+        file.set_len(128 * 1024 * 1024 + 1).unwrap();
+        drop(file);
+        assert!(Vfs::open_audio(&dir, None, 128 * 1024 * 1024).err().unwrap().contains("exceeds"));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }
 

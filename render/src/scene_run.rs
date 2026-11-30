@@ -61,10 +61,24 @@ pub fn is_scene(bg: &Path) -> bool {
 }
 
 pub fn load(args: &Args) -> Result<(Vfs, Scene), String> {
-    let txt = std::fs::read_to_string(args.bg.join("project.json")).map_err(|e| format!("project.json: {e}"))?;
+    load_scene(&args.bg, args.assets_dir.clone(), &args.props)
+}
+
+/// Shared scene loading path for the renderer.
+pub(crate) fn load_scene(dir: &Path, assets: Option<std::path::PathBuf>, overrides: &[(String, String)]) -> Result<(Vfs, Scene), String> {
+    load_scene_inner(dir, assets, overrides, false)
+}
+
+/// The helper may retain a second package copy, limited to 128 MiB of archive bytes.
+pub(crate) fn load_audio_scene(dir: &Path, assets: Option<std::path::PathBuf>, overrides: &[(String, String)]) -> Result<(Vfs, Scene), String> {
+    load_scene_inner(dir, assets, overrides, true)
+}
+
+fn load_scene_inner(dir: &Path, assets: Option<std::path::PathBuf>, overrides: &[(String, String)], audio: bool) -> Result<(Vfs, Scene), String> {
+    let txt = std::fs::read_to_string(dir.join("project.json")).map_err(|e| format!("project.json: {e}"))?;
     let proj: serde_json::Value = crate::pkg::parse_json(&txt).ok_or("project.json: invalid JSON")?;
-    let props = Props::load(&proj, &args.props);
-    let vfs = Vfs::open(&args.bg, args.assets_dir.clone())?;
+    let props = Props::load(&proj, overrides);
+    let vfs = if audio { Vfs::open_audio(dir, assets, 128 * 1024 * 1024)? } else { Vfs::open(dir, assets)? };
     let file = proj["file"].as_str().unwrap_or("scene.json").to_string();
     let j = vfs.read_json(&file).or_else(|| vfs.read_json("scene.json")).ok_or_else(|| format!("{file} not found in the wallpaper"))?;
     let s = scene::parse(&j, &props)?;
@@ -95,7 +109,8 @@ pub fn run(args: Args) {
 
     let mut sig_pipe = [0i32; 2];
     unsafe {
-        if libc::pipe2(sig_pipe.as_mut_ptr(), libc::O_NONBLOCK | libc::O_CLOEXEC) == 0 { SIG_PIPE_W.store(sig_pipe[1], Ordering::SeqCst); }
+        if libc::pipe2(sig_pipe.as_mut_ptr(), libc::O_NONBLOCK | libc::O_CLOEXEC) != 0 { fatal("cannot create signal wake pipe"); }
+        SIG_PIPE_W.store(sig_pipe[1], Ordering::SeqCst);
         let mut sa: libc::sigaction = std::mem::zeroed();
         sa.sa_sigaction = crate::on_signal as *const () as usize;
         libc::sigaction(libc::SIGTERM, &sa, std::ptr::null_mut());
@@ -183,8 +198,14 @@ pub fn run(args: Args) {
     }
     gl::load_with(|n| proc_addr(n) as *const _);
     set_opaque(&compositor, &surface, &qh, app.size);
-    let mut pending_audio = if args.silent || args.volume == 0 { None } else { crate::scene_sound::prepare(&vfs, &scn) };
-    let mut audio: Option<crate::scene_sound::Player> = None;
+    // Keep disabled until end-to-end helper playback and lifecycle are verified.
+    const SCENE_AUDIO_ENABLED: bool = false;
+    let has_sound = !args.silent && args.volume != 0 && crate::scene_sound::prepare(&scn).is_some();
+    if has_sound && !SCENE_AUDIO_ENABLED {
+        eprintln!("wallforge-render: note: scene audio disabled until helper supervision is integrated");
+    }
+    let mut audio: Option<crate::sound_worker::AudioWorker> = None;
+    let mut audio_started = false;
     let mut engine = Engine::new(vfs, scn, internal((bw, bh)), args.scaling).unwrap_or_else(|e| fatal(&e));
     engine.set_screen((bw, bh));
 
@@ -213,7 +234,7 @@ pub fn run(args: Args) {
         if engine.text_tick() { dirty = true; }
         if was_hidden && !crate::HIDDEN.load(Ordering::SeqCst) { was_hidden = false; app.cb_ready = true; dirty = true; }
         let paused = crate::PAUSED.load(Ordering::SeqCst);
-        if let Some(a) = &audio { a.set_paused(paused || crate::HIDDEN.load(Ordering::SeqCst)); }
+        if let Some(audio) = &audio { audio.set_state(paused, crate::HIDDEN.load(Ordering::SeqCst)); }
         if paused { app.cb_ready = false; was_paused = true; }
         else if was_paused { was_paused = false; app.cb_ready = true; dirty = true; next_due = Instant::now(); }
         let now = Instant::now();
@@ -227,7 +248,13 @@ pub fn run(args: Args) {
                     if unsafe { eglSwapBuffers(dpy, esurf) } == 0 {
                         eprintln!("wallforge-render: EGL swap failed; exiting"); break;
                     }
-                    if audio.is_none() { if let Some(mixer) = pending_audio.take() { audio = crate::scene_sound::Player::start(mixer, args.volume); } }
+                    if SCENE_AUDIO_ENABLED && has_sound && !audio_started {
+                        audio_started = true;
+                        match crate::scene_sound::helper_command(&args).and_then(crate::sound_worker::AudioWorker::start) {
+                            Ok(worker) => audio = Some(worker),
+                            Err(e) => eprintln!("wallforge-render: note: scene audio launch failed: {e}"),
+                        }
+                    }
                     shown += 1;
                     if shown == 1 { if let Some(r) = &app.ready_file { let _ = std::fs::write(r, "1"); } }
                 } else { was_hidden = true; }
