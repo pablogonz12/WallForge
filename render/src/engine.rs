@@ -23,8 +23,8 @@ void main(){ vec4 c = texture(t, uv); o = vec4(c.rgb * tint.rgb, c.a * tint.a); 
 
 fn compile(kind: u32, src: &str) -> Result<u32, String> {
     unsafe {
+        let c = CString::new(src).map_err(|_| "shader source contains a NUL byte".to_string())?;
         let s = gl::CreateShader(kind);
-        let c = CString::new(src).unwrap();
         gl::ShaderSource(s, 1, &c.as_ptr(), std::ptr::null());
         gl::CompileShader(s);
         let mut ok = 0; gl::GetShaderiv(s, gl::COMPILE_STATUS, &mut ok);
@@ -56,7 +56,7 @@ pub fn link(vs: &str, fs: &str) -> Result<u32, String> {
         Ok(p)
     }
 }
-fn loc(p: u32, n: &str) -> i32 { let c = CString::new(n).unwrap(); unsafe { gl::GetUniformLocation(p, c.as_ptr()) } }
+fn loc(p: u32, n: &str) -> i32 { let Ok(c) = CString::new(n) else { return -1 }; unsafe { gl::GetUniformLocation(p, c.as_ptr()) } }
 
 #[derive(Clone, Copy)]
 struct Target { tex: u32, fbo: u32, w: i32, h: i32 }
