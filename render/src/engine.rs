@@ -78,6 +78,13 @@ pub fn link(vs: &str, fs: &str) -> Result<u32, String> {
 }
 fn loc(p: u32, n: &str) -> i32 { let Ok(c) = CString::new(n) else { return -1 }; unsafe { gl::GetUniformLocation(p, c.as_ptr()) } }
 
+struct BloomUniforms { texture: i32, step: i32, threshold: i32, strength: i32, tint: i32 }
+impl BloomUniforms {
+    fn new(p: u32) -> Self {
+        Self { texture: loc(p, "t"), step: loc(p, "stepSize"), threshold: loc(p, "threshold"), strength: loc(p, "strength"), tint: loc(p, "tint") }
+    }
+}
+
 #[derive(Clone, Copy)]
 struct Target { tex: u32, fbo: u32, w: i32, h: i32 }
 impl Target {
@@ -146,6 +153,7 @@ pub struct Engine {
     audio_tried: bool,
     spec: crate::audiocap::Snapshot,
     bloom_prog: u32,
+    bloom_uniforms: Option<BloomUniforms>,
     context: crate::egl::EGLContext,
 }
 
@@ -238,6 +246,8 @@ mod bloom_gl_tests {
             let mut e = Engine::new(vfs, scn, (64, 64), Scaling::Fit).unwrap();
             let program = e.bloom_prog;
             assert_ne!(program, 0);
+            let u = e.bloom_uniforms.as_ref().unwrap();
+            assert!([u.texture, u.step, u.threshold, u.strength, u.tint].iter().all(|&loc| loc >= 0));
             assert_eq!((e.scene_rt.unwrap().w, e.scene_rt.unwrap().h), (64, 64));
             e.draw();
             e.resize((32, 48));
@@ -291,6 +301,7 @@ mod bloom_gl_tests {
             let mut failed = make(true, true);
             FAIL_BLOOM_SHADER.with(|v| v.set(false));
             assert_eq!(failed.bloom_prog, 0);
+            assert!(failed.bloom_uniforms.is_none());
             assert!(failed.scene_rt.is_some());
             assert!(failed.notes.iter().any(|n| n.contains("bloom unavailable")));
             assert!(pixels(&mut failed)[(32 * 64 + 32) * 4] > 200, "shader fallback must retain the scene");
@@ -318,14 +329,14 @@ impl Engine {
         let mut e = Engine { layers: vec![], prog, u_mvp: loc(prog, "mvp"), u_size: loc(prog, "size"), u_tint: loc(prog, "tint"), u_pm: loc(prog, "pm"), u_flip: loc(prog, "flip"), u_uvs: loc(prog, "uvs"), u_uvo: loc(prog, "uvo"),
             vao, view: scene::ident(), clear: scene.clear, scene_wh: (scene.width, scene.height), animated: false, audio_dirty: false, vram: 0, notes: vec![], scene_rt: None, white: 0, black: 0,
             out, screen: out, main_rt: None, scaling, vfs, scene, shader_cache: HashMap::new(), t0: std::time::Instant::now(), time_override: None, videos: vec![], texts: vec![], parts: Default::default(), prov: HashMap::new(), frame_state: vec![], frame_tex: vec![], frame_pre: vec![],
-            audio: None, audio_tried: false, spec: crate::audiocap::Snapshot::ZERO, bloom_prog: 0,
+            audio: None, audio_tried: false, spec: crate::audiocap::Snapshot::ZERO, bloom_prog: 0, bloom_uniforms: None,
             context: unsafe { crate::egl::eglGetCurrentContext() } };
         if e.scene.bloom.is_some() {
             #[cfg(test)]
             let fs = if FAIL_BLOOM_SHADER.with(|v| v.get()) { "invalid shader" } else { BLOOM_FS };
             #[cfg(not(test))]
             let fs = BLOOM_FS;
-            match link(BLOOM_VS, fs) { Ok(p) => e.bloom_prog = p, Err(err) => e.note(format!("note: bloom unavailable ({err}); drawing without bloom")) }
+            match link(BLOOM_VS, fs) { Ok(p) => { e.bloom_prog = p; e.bloom_uniforms = Some(BloomUniforms::new(p)); }, Err(err) => e.note(format!("note: bloom unavailable ({err}); drawing without bloom")) }
         }
         e.rebuild();
         Ok(e)
@@ -832,14 +843,14 @@ impl Engine {
                 gl::BindFramebuffer(gl::FRAMEBUFFER, main_fbo);
                 gl::Viewport(0, 0, self.out.0, self.out.1);
                 gl::Disable(gl::BLEND);
-                if let Some(b) = self.scene.bloom.filter(|_| self.bloom_prog != 0) {
+                if let (Some(b), Some(u)) = (self.scene.bloom, &self.bloom_uniforms) {
                     let p = self.bloom_prog;
                     gl::UseProgram(p);
-                    gl::Uniform1i(loc(p, "t"), 0);
-                    gl::Uniform2f(loc(p, "stepSize"), 3.0 / self.out.0.max(1) as f32, 3.0 / self.out.1.max(1) as f32);
-                    gl::Uniform1f(loc(p, "threshold"), b.threshold);
-                    gl::Uniform1f(loc(p, "strength"), b.strength);
-                    gl::Uniform3f(loc(p, "tint"), b.tint[0], b.tint[1], b.tint[2]);
+                    gl::Uniform1i(u.texture, 0);
+                    gl::Uniform2f(u.step, 3.0 / self.out.0.max(1) as f32, 3.0 / self.out.1.max(1) as f32);
+                    gl::Uniform1f(u.threshold, b.threshold);
+                    gl::Uniform1f(u.strength, b.strength);
+                    gl::Uniform3f(u.tint, b.tint[0], b.tint[1], b.tint[2]);
                     gl::ActiveTexture(gl::TEXTURE0); gl::BindTexture(gl::TEXTURE_2D, rt.tex);
                     gl::DrawArrays(gl::TRIANGLE_STRIP, 0, 4);
                 } else {
