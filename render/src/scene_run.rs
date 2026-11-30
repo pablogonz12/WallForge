@@ -183,6 +183,8 @@ pub fn run(args: Args) {
     }
     gl::load_with(|n| proc_addr(n) as *const _);
     set_opaque(&compositor, &surface, &qh, app.size);
+    let mut pending_audio = if args.silent || args.volume == 0 { None } else { crate::scene_sound::prepare(&vfs, &scn) };
+    let mut audio: Option<crate::scene_sound::Player> = None;
     let mut engine = Engine::new(vfs, scn, internal((bw, bh)), args.scaling).unwrap_or_else(|e| fatal(&e));
     engine.set_screen((bw, bh));
 
@@ -211,6 +213,7 @@ pub fn run(args: Args) {
         if engine.text_tick() { dirty = true; }
         if was_hidden && !crate::HIDDEN.load(Ordering::SeqCst) { was_hidden = false; app.cb_ready = true; dirty = true; }
         let paused = crate::PAUSED.load(Ordering::SeqCst);
+        if let Some(a) = &audio { a.set_paused(paused || crate::HIDDEN.load(Ordering::SeqCst)); }
         if paused { app.cb_ready = false; was_paused = true; }
         else if was_paused { was_paused = false; app.cb_ready = true; dirty = true; next_due = Instant::now(); }
         let now = Instant::now();
@@ -224,6 +227,7 @@ pub fn run(args: Args) {
                     if unsafe { eglSwapBuffers(dpy, esurf) } == 0 {
                         eprintln!("wallforge-render: EGL swap failed; exiting"); break;
                     }
+                    if audio.is_none() { if let Some(mixer) = pending_audio.take() { audio = crate::scene_sound::Player::start(mixer, args.volume); } }
                     shown += 1;
                     if shown == 1 { if let Some(r) = &app.ready_file { let _ = std::fs::write(r, "1"); } }
                 } else { was_hidden = true; }
