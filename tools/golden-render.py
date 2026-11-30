@@ -22,6 +22,8 @@ def main():
     output = args.output.resolve()
     output.mkdir(parents=True, exist_ok=True)
     actual = output / "scene.png"
+    if actual == REFERENCE.resolve() and not args.update:
+        raise SystemExit(f"FAIL: --output would overwrite the reference {REFERENCE}; use --update to replace it")
     env = dict(os.environ, EGL_PLATFORM="surfaceless", LIBGL_ALWAYS_SOFTWARE="1")
     with tempfile.TemporaryDirectory() as tmp:
         scene = Path(tmp) / "scene"
