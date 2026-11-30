@@ -122,7 +122,8 @@ pub fn parse(b: &[u8], header_only: bool) -> Result<Tex, String> {
     // some GIF templates store a header size (the image size) smaller than the stored, padded sprite sheet: trust the stored mip size
     let (tex_w, tex_h) = if layout < 4 && !header_only { match (r.b.get(r.p + 4..r.p + 8), r.b.get(r.p + 8..r.p + 12)) {
         (Some(w), Some(h)) => { let (w, h) = (u32::from_le_bytes([w[0], w[1], w[2], w[3]]), u32::from_le_bytes([h[0], h[1], h[2], h[3]])); if w >= tex_w && h >= tex_h && w <= 16384 && h <= 16384 && b.windows(8).any(|x| x == b"TEXS0001") { (w, h) } else { (tex_w, tex_h) } } _ => (tex_w, tex_h) } } else { (tex_w, tex_h) };
-    let frames = b.windows(8).position(|w| w == b"TEXS0003" || w == b"TEXS0002" || w == b"TEXS0001").map(|i| parse_frames_at(&b[i + 9..], if &b[i..i + 8] == b"TEXS0001" { 4 } else { 12 })).unwrap_or_default();
+    let frames = b.windows(8).position(|w| w == b"TEXS0003" || w == b"TEXS0002" || w == b"TEXS0001")
+        .and_then(|i| Some(parse_frames_at(b.get(i + 9..)?, if &b[i..i + 8] == b"TEXS0001" { 4 } else { 12 }))).unwrap_or_default();
     let frames: Vec<SpriteFrame> = if frames.len() > 1 && frames.iter().all(|f| f.x >= 0.0 && f.y >= 0.0 && f.x + f.w <= tex_w as f32 + 0.5 && f.y + f.h <= tex_h as f32 + 0.5) { frames } else { vec![] };
     let frame = frames.first().map(|f| (f.w as u32, f.h as u32));
     if std::env::var("WF_DBG").is_ok() { eprintln!("tex frame={:?} {}x{} img {}x{}", frame, tex_w, tex_h, img_w, img_h); }
@@ -140,6 +141,7 @@ pub fn parse(b: &[u8], header_only: bool) -> Result<Tex, String> {
             if r.u32()? != 1 { return Err("tex: unknown v4 mip param".into()); }
         }
         let (w, h) = (r.u32()?, r.u32()?);
+        if w == 0 || h == 0 || w > 16384 || h > 16384 { return Err("tex: bad mip dimensions".into()); }
         let (lz4, dsize) = if layout >= 2 { (r.u32()? == 1, r.u32()? as usize) } else { (false, 0) };
         let n = r.u32()? as usize;
         let raw = r.bytes(n)?;
@@ -451,6 +453,23 @@ mod tests {
         assert!(parse(&bad, false).is_err());
         assert!(parse(&synth::tex(0, 0, 8, 4, 8, 4, 1, -1, &[(8, 4, vec![0; 8], false)]), false).is_err());
         assert!(parse(&synth::tex(5, 0, 8, 4, 8, 4, 1, -1, &[(8, 4, vec![0; 128], false)]), false).is_err());
+    }
+    #[test]
+    fn sprite_marker_at_the_end_does_not_panic() {
+        // a TEXS magic in the last 8 bytes used to slice past the end of the file
+        for tail in [&b"TEXS0003"[..], b"TEXS0001", b"TEXS0002\0"] {
+            let mut b = synth::tex(0, 0, 8, 4, 8, 4, 1, -1, &[(8, 4, vec![0; 128], false)]);
+            b.extend_from_slice(tail);
+            let _ = parse(&b, false);
+            let _ = parse(&b, true);
+        }
+    }
+    #[test]
+    fn mip_dimensions_are_bounded() {
+        for (w, h) in [(16385, 1), (1, 16385), (u32::MAX, u32::MAX), (1 << 31, 1 << 31)] {
+            let t = synth::tex(0, 0, 8, 4, 8, 4, 1, -1, &[(w, h, vec![0; 128], false)]);
+            assert!(parse(&t, false).is_err(), "{w}x{h} accepted");
+        }
     }
     #[test]
     fn meta_and_downscale() {
