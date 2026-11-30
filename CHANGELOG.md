@@ -1,6 +1,44 @@
 # Changelog
 
-## Unreleased
+## 0.9.0 (2026-11-30)
+
+### Fixed
+
+- **A wallpaper that fails to start no longer blanks the screen.** When the new renderer exits before its first
+  frame, the wallpaper already showing stays, and Apply reports the error instead of saving the switch. Switching to a
+  preloaded wallpaper is still instant, and a scene that is slow to load is never killed.
+- **Monitors that reuse each other's connector keep their wallpapers.** If monitor B takes unplugged monitor A's
+  connector, A's wallpaper is remembered and comes back when A returns on any connector. Changing B's wallpaper or
+  closing an older window no longer erases it, and concurrent saves (per-monitor rotation, the daemon) no longer
+  overwrite each other.
+- **`update.sh` never deletes local work.** When the installed copy cannot fast-forward, a copy with edits, commits on
+  any branch or tag, a stash, or anything it cannot verify is moved to `<prefix>.backup-<time>` instead of deleted.
+- **One odd `project.json` no longer empties the library**: fields of the wrong type are tolerated, and a preview
+  must lie inside the wallpaper's own folder.
+- A settings file of the wrong shape, or with a non-numeric version, no longer stops the app from starting;
+  `wallforge --doctor` names the problem.
+- The session daemon backs off when starting a wallpaper keeps failing, instead of retrying on every loop.
+- **Arch install instructions pointed at a dead pacman repository**; the `Server =` line is now
+  `https://pablogonz12.github.io/WallForge/arch/x86_64`. If you added the old line, update
+  `/etc/pacman.d/wallforge.conf`.
+- `install.sh` checks for `rsync` before copying a source install and says what to install.
+- Settings explain that *Disable mouse interaction* applies to web wallpapers and the legacy renderer, and *Disable
+  parallax* only to the legacy renderer.
+
+### New
+
+- **Previews for imported web wallpapers**, taken on a hidden virtual display when `xvfb-run` is installed (Arch:
+  `xorg-server-xvfb`); never on your desktop. Imports run off the window's main thread.
+- **Wikimedia Commons**: ten more topics (oceans, snow, fire, Earth from space, ...), each including its
+  subcategories, and only 720p or better.
+
+### Project
+
+- CI runs a headless Sway smoke test (scene and video on the background layer), CodeQL for Python, Rust and the
+  workflows, and OpenSSF Scorecard; actions are pinned by commit and kept current by Dependabot.
+- More tests for Lively imports, the updater, the library scan and renderer switching (174 in total).
+
+### Session daemon and updates
 
 - **Updates swap the renderer.** The session daemon keeps renderers alive across a service restart (so a restart is
   not a black flash), which meant an update kept running the old renderer binary. `install.sh` now ends with
