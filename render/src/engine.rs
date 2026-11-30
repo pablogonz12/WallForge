@@ -19,7 +19,26 @@ void main(){ vec2 p = vec2(float(gl_VertexID & 1), float(gl_VertexID >> 1));
  uv = vec2(p.x, flip > 0.5 ? p.y : 1.0 - p.y) * uvs + uvo; gl_Position = mvp * vec4((p - 0.5) * size, 0.0, 1.0); }";
 const FS: &str = "#version 300 es
 precision highp float; in vec2 uv; out vec4 o; uniform sampler2D t; uniform vec4 tint; uniform float pm;
-void main(){ vec4 c = texture(t, uv); o = vec4(c.rgb * tint.rgb, c.a * tint.a); if (pm > 0.5) o.rgb *= o.a; }";
+ void main(){ vec4 c = texture(t, uv); o = vec4(c.rgb * tint.rgb, c.a * tint.a); if (pm > 0.5) o.rgb *= o.a; }";
+// Independent, deliberately simple LDR approximation: threshold samples in a small Gaussian kernel
+// and add their glow to the already-composited frame. No external shader assets are required.
+const BLOOM_VS: &str = "#version 300 es
+out vec2 uv;
+void main(){ vec2 p=vec2(float(gl_VertexID & 1), float(gl_VertexID >> 1)); uv=p; gl_Position=vec4(p*2.0-1.0,0.0,1.0); }";
+const BLOOM_FS: &str = "#version 300 es
+precision highp float; in vec2 uv; out vec4 o; uniform sampler2D t;
+uniform vec2 stepSize; uniform float threshold; uniform float strength; uniform vec3 tint;
+void main(){ vec4 base=texture(t,uv); vec3 glow=vec3(0.0); float total=0.0;
+ for(int y=-3;y<=3;y++) for(int x=-3;x<=3;x++){
+  float w=exp(-float(x*x+y*y)/5.0); vec3 c=texture(t,uv+vec2(float(x),float(y))*stepSize).rgb;
+  float brightness=max(max(c.r,c.g),c.b); glow+=c*max(brightness-threshold,0.0)*w; total+=w;
+ } o=vec4(base.rgb+glow/total*strength*tint,base.a); }";
+
+#[cfg(test)]
+thread_local! {
+    static FAIL_BLOOM_SHADER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static FAIL_SCENE_FBO: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
 
 fn compile(kind: u32, src: &str) -> Result<u32, String> {
     unsafe {
@@ -126,6 +145,23 @@ pub struct Engine {
     audio: Option<crate::audiocap::Capture>,
     audio_tried: bool,
     spec: crate::audiocap::Snapshot,
+    bloom_prog: u32,
+    context: crate::egl::EGLContext,
+}
+
+impl Drop for Engine {
+    fn drop(&mut self) {
+        // GL names belong to the creating context, not an arbitrary current context.
+        // Both renderer entry points drop Engine before unbinding EGL.
+        if unsafe { crate::egl::eglGetCurrentContext() } == self.context && !self.context.is_null() {
+            if let Some(rt) = self.scene_rt.take() { rt.free(); }
+            if self.bloom_prog != 0 { unsafe {
+                let mut current = 0; gl::GetIntegerv(gl::CURRENT_PROGRAM, &mut current);
+                if current as u32 == self.bloom_prog { gl::UseProgram(0); }
+                gl::DeleteProgram(self.bloom_prog);
+            } }
+        }
+    }
 }
 
 /// `_rt_imageLayerComposite_<id>_a` -> Some(id): another layer's rendered output.
@@ -171,6 +207,101 @@ fn world_of(objs: &[scene::Obj], i: usize, depth: u32) -> Mat4 {
 
 fn blend_of(s: &str) -> Blend { match s { "additive" => Blend::Additive, "multiply" => Blend::Multiply, "screen" => Blend::Screen, _ => Blend::Alpha } }
 
+#[cfg(test)]
+mod bloom_gl_tests {
+    use super::*;
+    use crate::egl::*;
+
+    // Opt-in: cargo test remains display-free without requiring EGL. Run only in a disposable
+    // container: WF_TEST_SURFACELESS=1 EGL_PLATFORM=surfaceless LIBGL_ALWAYS_SOFTWARE=1 cargo test ...
+    #[test]
+    fn resize_and_drop_bloom_resources() {
+        if std::env::var_os("WF_TEST_SURFACELESS").is_none() { return; }
+        unsafe {
+            let null = std::ptr::null_mut();
+            let d = eglGetPlatformDisplay(EGL_PLATFORM_SURFACELESS_MESA, null, std::ptr::null());
+            let (mut major, mut minor) = (0, 0);
+            assert!(!d.is_null() && eglInitialize(d, &mut major, &mut minor) != 0);
+            assert_ne!(eglBindAPI(EGL_OPENGL_ES_API), 0);
+            let attrs = [EGL_SURFACE_TYPE, EGL_PBUFFER_BIT, EGL_RENDERABLE_TYPE, EGL_OPENGL_ES3_BIT,
+                EGL_RED_SIZE, 8, EGL_GREEN_SIZE, 8, EGL_BLUE_SIZE, 8, EGL_ALPHA_SIZE, 8, EGL_NONE];
+            let mut cfg = null; let mut n = 0;
+            assert_ne!(eglChooseConfig(d, attrs.as_ptr(), &mut cfg, 1, &mut n), 0);
+            assert!(n > 0);
+            let ctx = eglCreateContext(d, cfg, null, [EGL_CONTEXT_CLIENT_VERSION, 3, EGL_NONE].as_ptr());
+            let surface = eglCreatePbufferSurface(d, cfg, [EGL_WIDTH, 64, EGL_HEIGHT, 64, EGL_NONE].as_ptr());
+            assert!(!ctx.is_null() && !surface.is_null() && eglMakeCurrent(d, surface, surface, ctx) != 0);
+            gl::load_with(|name| proc_addr(name) as *const _);
+            let j = serde_json::json!({"general":{"orthogonalprojection":{"width":64,"height":64},"bloom":true,"bloomstrength":1},"objects":[]});
+            let scn = scene::parse(&j, &scene::Props::default()).unwrap();
+            let vfs = Vfs { pkg: None, dir: std::path::PathBuf::new(), assets: None };
+            let mut e = Engine::new(vfs, scn, (64, 64), Scaling::Fit).unwrap();
+            let program = e.bloom_prog;
+            assert_ne!(program, 0);
+            assert_eq!((e.scene_rt.unwrap().w, e.scene_rt.unwrap().h), (64, 64));
+            e.draw();
+            e.resize((32, 48));
+            let rt = e.scene_rt.unwrap();
+            assert_eq!((rt.w, rt.h), (32, 48));
+            e.draw();
+            assert_eq!(gl::GetError(), gl::NO_ERROR);
+            drop(e);
+            assert_eq!(gl::IsFramebuffer(rt.fbo), gl::FALSE);
+            assert_eq!(gl::IsTexture(rt.tex), gl::FALSE);
+            assert_eq!(gl::IsProgram(program), gl::FALSE);
+
+            let files: Vec<(&str, Vec<u8>)> = [
+                ("models/solid.json", r#"{"material":"materials/solid.json"}"#),
+                ("materials/solid.json", r#"{"passes":[{"shader":"solid"}]}"#),
+                ("models/full.json", r#"{"material":"materials/full.json"}"#),
+                ("materials/full.json", r#"{"passes":[{"textures":["_rt_FullFrameBuffer"]}]}"#),
+                ("effects/copy.json", r#"{"passes":[{}]}"#),
+            ].iter().map(|(name, data)| (*name, data.as_bytes().to_vec())).collect();
+            let make = |full: bool, bloom: bool| {
+                let mut objects = vec![serde_json::json!({"id":1,"image":"models/solid.json","origin":"32 32 0","size":"24 24","color":"1 0 0"})];
+                if full { objects.push(serde_json::json!({"id":2,"image":"models/full.json","effects":[{"file":"effects/copy.json"}]})); }
+                let j = serde_json::json!({"general":{"orthogonalprojection":{"width":64,"height":64},"clearcolor":"0 0 0.25","bloom":bloom,"bloomstrength":1},"objects":objects});
+                let scn = scene::parse(&j, &scene::Props::default()).unwrap();
+                let pkg = crate::pkg::Pkg::parse(crate::pkg::build(&files)).unwrap();
+                Engine::new(Vfs { pkg: Some(pkg), dir: std::path::PathBuf::new(), assets: None }, scn, (64, 64), Scaling::Fit).unwrap()
+            };
+            let pixels = |e: &mut Engine| {
+                e.draw();
+                gl::BindFramebuffer(gl::FRAMEBUFFER, 0);
+                let mut data = vec![0u8; 64 * 64 * 4];
+                gl::ReadPixels(0, 0, 64, 64, gl::RGBA, gl::UNSIGNED_BYTE, data.as_mut_ptr() as *mut _);
+                data
+            };
+            let mut baseline = make(false, false);
+            let expected = pixels(&mut baseline);
+            assert!(expected[(32 * 64 + 32) * 4] > 200, "fixture must contain a red layer");
+            drop(baseline);
+
+            FAIL_SCENE_FBO.with(|v| v.set(true));
+            let mut failed = make(true, true);
+            FAIL_SCENE_FBO.with(|v| v.set(false));
+            assert!(failed.scene_rt.is_none());
+            assert!(failed.notes.iter().any(|n| n.contains("fullscreen scene effects skipped")));
+            assert!(failed.layers[1].full && failed.layers[1].ping.is_some() && !failed.layers[1].composite);
+            assert_eq!(pixels(&mut failed), expected, "framebuffer fallback must preserve the scene");
+            assert_eq!(failed.frame_state[1], 0, "fullscreen effect must not execute");
+            drop(failed);
+
+            FAIL_BLOOM_SHADER.with(|v| v.set(true));
+            let mut failed = make(true, true);
+            FAIL_BLOOM_SHADER.with(|v| v.set(false));
+            assert_eq!(failed.bloom_prog, 0);
+            assert!(failed.scene_rt.is_some());
+            assert!(failed.notes.iter().any(|n| n.contains("bloom unavailable")));
+            assert!(pixels(&mut failed)[(32 * 64 + 32) * 4] > 200, "shader fallback must retain the scene");
+            assert_eq!(failed.frame_state[1], 2, "fullscreen effect still runs with a valid scene source");
+            drop(failed);
+            eglMakeCurrent(d, null, null, null);
+            eglDestroySurface(d, surface);
+        }
+    }
+}
+
 impl Engine {
     pub fn new(vfs: Vfs, scene: Scene, out: (i32, i32), scaling: Scaling) -> Result<Engine, String> {
         let prog = link(VS, FS)?;
@@ -187,7 +318,15 @@ impl Engine {
         let mut e = Engine { layers: vec![], prog, u_mvp: loc(prog, "mvp"), u_size: loc(prog, "size"), u_tint: loc(prog, "tint"), u_pm: loc(prog, "pm"), u_flip: loc(prog, "flip"), u_uvs: loc(prog, "uvs"), u_uvo: loc(prog, "uvo"),
             vao, view: scene::ident(), clear: scene.clear, scene_wh: (scene.width, scene.height), animated: false, audio_dirty: false, vram: 0, notes: vec![], scene_rt: None, white: 0, black: 0,
             out, screen: out, main_rt: None, scaling, vfs, scene, shader_cache: HashMap::new(), t0: std::time::Instant::now(), time_override: None, videos: vec![], texts: vec![], parts: Default::default(), prov: HashMap::new(), frame_state: vec![], frame_tex: vec![], frame_pre: vec![],
-            audio: None, audio_tried: false, spec: crate::audiocap::Snapshot::ZERO };
+            audio: None, audio_tried: false, spec: crate::audiocap::Snapshot::ZERO, bloom_prog: 0,
+            context: unsafe { crate::egl::eglGetCurrentContext() } };
+        if e.scene.bloom.is_some() {
+            #[cfg(test)]
+            let fs = if FAIL_BLOOM_SHADER.with(|v| v.get()) { "invalid shader" } else { BLOOM_FS };
+            #[cfg(not(test))]
+            let fs = BLOOM_FS;
+            match link(BLOOM_VS, fs) { Ok(p) => e.bloom_prog = p, Err(err) => e.note(format!("note: bloom unavailable ({err}); drawing without bloom")) }
+        }
         e.rebuild();
         Ok(e)
     }
@@ -258,7 +397,8 @@ impl Engine {
                 for t in all { if t.fbo != 0 && seen.insert(t.fbo) { t.free(); } }
             }
         }
-        self.videos.clear(); self.texts.clear(); self.layers.clear(); self.parts.clear(); self.vram = 0; self.animated = false; self.scene_rt = None;
+        if let Some(rt) = self.scene_rt.take() { rt.free(); }
+        self.videos.clear(); self.texts.clear(); self.layers.clear(); self.parts.clear(); self.vram = 0; self.animated = false;
         self.prov.clear(); self.frame_state.clear(); self.frame_tex.clear();
         if let Some(rt) = self.main_rt.take() { rt.free(); }
         let (v, sx, sy) = view_matrix(self.scene_wh.0, self.scene_wh.1, self.out.0, self.out.1, self.scaling);
@@ -345,9 +485,18 @@ impl Engine {
             self.layers.push(layer);
             if matches!(o.kind, Kind::Image { .. }) { self.prov.insert(o.id, li); }
         }
-        if self.layers.iter().any(|l| l.full) {
+        if self.layers.iter().any(|l| l.full) || self.bloom_prog != 0 {
             let rt = Target::new(self.out.0.max(1), self.out.1.max(1));
-            self.vram += rt.bytes(); self.scene_rt = Some(rt);
+            #[cfg(test)]
+            if FAIL_SCENE_FBO.with(|v| v.get()) { unsafe {
+                gl::FramebufferTexture2D(gl::FRAMEBUFFER, gl::COLOR_ATTACHMENT0, gl::TEXTURE_2D, 0, 0);
+            } }
+            if unsafe { gl::CheckFramebufferStatus(gl::FRAMEBUFFER) } == gl::FRAMEBUFFER_COMPLETE {
+                self.vram += rt.bytes(); self.scene_rt = Some(rt);
+            } else {
+                rt.free();
+                self.note("note: scene framebuffer unavailable; bloom disabled and fullscreen scene effects skipped".into());
+            }
         }
         for (k, t) in cache { if let Some(t) = t { if std::env::var("WF_DBG").is_ok() { eprintln!("vram: cached {k} {:.1} MiB {}x{}", t.bytes as f64 / 1048576.0, t.w, t.h); } self.vram += t.bytes; } }
         let mut missing: Vec<String> = vec![];
@@ -653,6 +802,7 @@ impl Engine {
             let (full, has_ping) = (self.layers[li].full, self.layers[li].ping.is_some());
             if self.layers[li].hidden { continue; } // render-target producer: drawn on demand by its consumers
             if full && !has_ping { continue; }
+            if full && !self.layers[li].composite && self.scene_rt.is_none() { continue; }
             let src_tex = { let e = self.ensure(li, t).0; self.frame_pre.get(li).copied().flatten().unwrap_or(e) }; // a sampled layer's export is scene-space bottom-up: draw its own image instead
             let l = &self.layers[li];
             let mvp = scene::mul(&self.view, &l.world);
@@ -682,6 +832,17 @@ impl Engine {
                 gl::BindFramebuffer(gl::FRAMEBUFFER, main_fbo);
                 gl::Viewport(0, 0, self.out.0, self.out.1);
                 gl::Disable(gl::BLEND);
+                if let Some(b) = self.scene.bloom.filter(|_| self.bloom_prog != 0) {
+                    let p = self.bloom_prog;
+                    gl::UseProgram(p);
+                    gl::Uniform1i(loc(p, "t"), 0);
+                    gl::Uniform2f(loc(p, "stepSize"), 3.0 / self.out.0.max(1) as f32, 3.0 / self.out.1.max(1) as f32);
+                    gl::Uniform1f(loc(p, "threshold"), b.threshold);
+                    gl::Uniform1f(loc(p, "strength"), b.strength);
+                    gl::Uniform3f(loc(p, "tint"), b.tint[0], b.tint[1], b.tint[2]);
+                    gl::ActiveTexture(gl::TEXTURE0); gl::BindTexture(gl::TEXTURE_2D, rt.tex);
+                    gl::DrawArrays(gl::TRIANGLE_STRIP, 0, 4);
+                } else {
                 gl::UseProgram(self.prog);
                 gl::UniformMatrix4fv(self.u_mvp, 1, gl::FALSE, scene::ident().as_ptr());
                 gl::Uniform2f(self.u_size, 2.0, 2.0);
@@ -689,6 +850,7 @@ impl Engine {
                 gl::Uniform1f(self.u_flip, 1.0); gl::Uniform2f(self.u_uvs, 1.0, 1.0); gl::Uniform2f(self.u_uvo, 0.0, 0.0);
                 gl::ActiveTexture(gl::TEXTURE0); gl::BindTexture(gl::TEXTURE_2D, rt.tex);
                 gl::DrawArrays(gl::TRIANGLE_STRIP, 0, 4);
+                }
             }
         }
         if scaled {
@@ -765,6 +927,9 @@ impl Engine {
         }
         let mut ext: HashMap<String, (u32, i32, i32)> = HashMap::new();
         for d in deps {
+            // A fullscreen producer that consumes the scene cannot run without the scene framebuffer.
+            // Leave its binding unresolved, using the existing previous-buffer fallback instead.
+            if self.scene_rt.is_none() && self.layers[d].full && !self.layers[d].composite { continue; }
             let v = self.ensure(d, t);
             let did = self.layers[d].id;
             let names: Vec<String> = self.layers[li].passes.iter().flat_map(|p| p.binds.iter().filter(|(_, n)| rt_layer_id(n) == Some(did)).map(|(_, n)| n.clone())).collect();

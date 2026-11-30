@@ -50,6 +50,7 @@ extern "C" {
     pub fn eglGetDisplay(native: *mut c_void) -> EGLDisplay;
     pub fn eglDestroySurface(d: EGLDisplay, s: EGLSurface) -> EGLBoolean;
     pub fn eglMakeCurrent(d: EGLDisplay, dr: EGLSurface, rd: EGLSurface, c: EGLContext) -> EGLBoolean;
+    pub fn eglGetCurrentContext() -> EGLContext;
     pub fn eglSwapBuffers(d: EGLDisplay, s: EGLSurface) -> EGLBoolean;
     pub fn eglSwapInterval(d: EGLDisplay, i: EGLint) -> EGLBoolean;
     pub fn eglQueryString(d: EGLDisplay, name: EGLint) -> *const c_char;

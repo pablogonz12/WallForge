@@ -139,12 +139,43 @@ pub struct Obj {
 
 pub struct Scene {
     pub width: f32, pub height: f32, pub clear: [f32; 3],
+    pub bloom: Option<Bloom>,
     pub objects: Vec<Obj>,
     /// Layers hidden with `visible: false`. Not composited, but their render targets can be sampled by other
     /// layers (`_rt_imageLayerComposite_<id>_a`), so the renderer still builds them on demand.
     pub hidden: Vec<Obj>,
     pub fatal: Vec<String>,    // reasons the scene cannot be rendered at all (3D)
     pub warnings: Vec<String>, // features ignored in stage 1
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Bloom { pub strength: f32, pub threshold: f32, pub tint: [f32; 3] }
+
+fn bloom(g: &Value, props: &Props) -> Option<Bloom> {
+    if !props.boolean(g.get("bloom"), false) { return None; }
+    let number = |key: &str, default: f32| props.floats(g.get(key)).and_then(|v| v.first().copied()).filter(|x| x.is_finite()).unwrap_or(default);
+    let strength = number("bloomstrength", 0.0).clamp(0.0, 16.0);
+    if strength == 0.0 { return None; }
+    let tint = v3(props.floats(g.get("bloomtint")), [1.0; 3]).map(|v| if v.is_finite() { v.clamp(0.0, 1.0) } else { 1.0 });
+    Some(Bloom { strength, threshold: number("bloomthreshold", 1.0).clamp(0.0, 1.0), tint })
+}
+
+#[cfg(test)]
+mod bloom_tests {
+    use super::*;
+    use serde_json::json;
+    #[test]
+    fn bindings_and_safe_defaults() {
+        let p = Props::load(&json!({"general":{"properties":{"on":{"value":true},"amount":{"value":2.0},"cut":{"value":0.5}}}}), &[]);
+        assert!(bloom(&json!({}), &p).is_none());
+        assert!(bloom(&json!({"bloom":false,"bloomstrength":2}), &p).is_none());
+        assert!(bloom(&json!({"bloom":true}), &p).is_none());
+        let b = bloom(&json!({"bloom":{"user":"on","value":false},"bloomstrength":{"user":"amount","value":0},"bloomthreshold":{"user":"cut","value":1},"bloomtint":"1 0.5 0"}), &p).unwrap();
+        assert_eq!((b.strength, b.threshold, b.tint), (2.0, 0.5, [1.0, 0.5, 0.0]));
+        let p = Props::load(&json!({}), &[("on".into(), "false".into())]);
+        assert!(bloom(&json!({"bloom":{"user":"on","value":true},"bloomstrength":1}), &p).is_none());
+        assert!(bloom(&json!({"bloom":true,"bloomstrength":-2}), &p).is_none());
+    }
 }
 
 pub fn parse(j: &Value, props: &Props) -> Result<Scene, String> {
@@ -207,7 +238,7 @@ pub fn parse(j: &Value, props: &Props) -> Result<Scene, String> {
     }
     // auto projection (GIF-template scenes: width/height null): the scene is as large as its biggest sized layer
     if auto_size { if let Some(sz) = objects.iter().filter(|o| matches!(o.kind, Kind::Image { .. })).filter_map(|o| o.size.map(|s| [s[0] * o.scale[0].abs(), s[1] * o.scale[1].abs()])).max_by(|a, b| (a[0] * a[1]).total_cmp(&(b[0] * b[1]))) { if sz[0] > 0.0 && sz[1] > 0.0 { width = sz[0]; height = sz[1]; } } }
-    Ok(Scene { width, height, clear, objects, hidden: hidden_objs, fatal, warnings })
+    Ok(Scene { width, height, clear, bloom: bloom(g, props), objects, hidden: hidden_objs, fatal, warnings })
 }
 
 // ---------------- model / material ----------------

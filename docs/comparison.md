@@ -53,7 +53,7 @@ These are real gaps, documented in [compatibility.md](compatibility.md):
 - **3D scenes** and **puppet (mesh) animation**: not supported. 3D scenes are detected and refused rather than shown
   broken.
 - **Particles** are approximated: colour and motion are close, exact emitter shapes are not.
-- **Bloom and HDR** post-processing are approximated.
+- **Standard scene bloom** is an independently implemented LDR approximation; HDR post-processing is unsupported.
 
 If a wallpaper matters to you and it looks wrong here, please
 [open an issue](https://github.com/pgm1207/WallForge/issues/new/choose) with its Workshop link — the compatibility

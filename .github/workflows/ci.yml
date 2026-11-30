@@ -71,8 +71,12 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
       - name: Build the renderer
         run: cargo build --release --locked --manifest-path render/Cargo.toml
+      - name: Bloom resize and resource cleanup
+        run: WF_TEST_SURFACELESS=1 EGL_PLATFORM=surfaceless LIBGL_ALWAYS_SOFTWARE=1 cargo test --release --locked --manifest-path render/Cargo.toml bloom_gl_tests -- --test-threads=1
       - name: Renderer visual regression
         run: python tools/golden-render.py render/target/release/wallforge-render --output golden-output
+      - name: Bloom visual behavior
+        run: python tools/bloom-render.py render/target/release/wallforge-render
       - name: Upload visual regression images
         if: failure()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2

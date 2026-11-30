@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 """Capture and compare the generated scene using Mesa's surfaceless renderer."""
 import argparse
+import json
 import os
+import struct
 import subprocess
 import tempfile
 from pathlib import Path
@@ -10,6 +12,41 @@ from PIL import Image, ImageChops
 
 ROOT = Path(__file__).resolve().parent.parent
 REFERENCE = ROOT / "tests/golden/scene.png"
+
+def disable_bloom_in_package(path):
+    """Modify only the generated fixture, never a user's wallpaper."""
+    data = path.read_bytes()
+    pos = 0
+
+    def number():
+        nonlocal pos
+        n, = struct.unpack_from("<I", data, pos)
+        pos += 4
+        return n
+
+    def string():
+        nonlocal pos
+        n = number()
+        value = data[pos:pos + n]
+        pos += n
+        return value
+
+    magic = string()
+    entries = [(string(), number(), number()) for _ in range(number())]
+    contents = [(name, data[pos + offset:pos + offset + size]) for name, offset, size in entries]
+    entries = []
+    for name, content in contents:
+        if name == b"scene.json":
+            scene = json.loads(content)
+            scene["general"].update(bloom=False, bloomstrength=4, bloomthreshold=0.5)
+            content = json.dumps(scene).encode()
+        entries.append((name, content))
+    header = struct.pack("<I", len(magic)) + magic + struct.pack("<I", len(entries))
+    body = b""
+    for name, content in entries:
+        header += struct.pack("<I", len(name)) + name + struct.pack("<II", len(body), len(content))
+        body += content
+    path.write_bytes(header + body)
 
 
 def main():
@@ -33,6 +70,16 @@ def main():
             "--silent", "--screenshot", str(actual), "--screenshot-size", "320x180",
             "--screenshot-time", "2",
         ], check=True, env=env)
+        disable_bloom_in_package(scene / "scene.pkg")
+        disabled = Path(tmp) / "disabled.png"
+        subprocess.run([
+            renderer, "--bg", str(scene), "--assets-dir", str(Path(tmp) / "no-assets"),
+            "--silent", "--screenshot", str(disabled), "--screenshot-size", "320x180",
+            "--screenshot-time", "2",
+        ], check=True, env=env)
+        with Image.open(actual) as before, Image.open(disabled) as after:
+            if before.convert("RGBA").tobytes() != after.convert("RGBA").tobytes():
+                raise SystemExit("FAIL: explicitly disabled bloom changed the generated scene")
     if args.update:
         REFERENCE.write_bytes(actual.read_bytes())
         print(f"Updated {REFERENCE}")
