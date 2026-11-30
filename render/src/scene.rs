@@ -120,7 +120,33 @@ pub struct PassOv { pub constants: Map<String, Value>, pub textures: Vec<Option<
 pub struct EffectRef { pub file: String, pub name: String, pub passes: Vec<PassOv> }
 
 #[derive(Clone)]
-pub enum Kind { Image { model: String }, Particle { file: String, ov: Vec<(String, Vec<f32>)> }, Sound { files: Vec<String> }, Light, Group, Other(String), Text(Box<crate::text::TextDef>) }
+pub struct SoundDef {
+    pub files: Vec<String>,
+    pub playback_mode: String,
+    pub start_silent: bool,
+    pub min_time: f32,
+    pub max_time: f32,
+    pub volume: f32,
+}
+
+impl SoundDef {
+    fn parse(o: &Value, files: &[Value], props: &Props) -> Self {
+        let number = |name: &str, default: f32| props.floats(o.get(name)).and_then(|v| v.first().copied()).filter(|v| v.is_finite()).unwrap_or(default);
+        let min_time = number("mintime", 1.0).max(0.0);
+        let mode = o.get("playbackmode").map(|v| props.resolve(v)).and_then(|v| v.as_str().map(str::to_ascii_lowercase)).unwrap_or_else(|| "single".into());
+        SoundDef {
+            files: files.iter().filter_map(|x| x.as_str().map(String::from)).collect(),
+            playback_mode: mode,
+            start_silent: props.boolean(o.get("startsilent"), false),
+            min_time,
+            max_time: number("maxtime", 5.0).max(min_time),
+            volume: number("volume", 1.0).clamp(0.0, 1.0),
+        }
+    }
+}
+
+#[derive(Clone)]
+pub enum Kind { Image { model: String }, Particle { file: String, ov: Vec<(String, Vec<f32>)> }, Sound(SoundDef), Light, Group, Other(String), Text(Box<crate::text::TextDef>) }
 
 /// WE `alignment`: which point of the layer the origin refers to; returns the quad centre offset in layer sizes.
 pub fn align_of(a: &str) -> [f32; 2] {
@@ -210,7 +236,7 @@ pub fn parse(j: &Value, props: &Props) -> Result<Scene, String> {
         let is_hidden = hidden.contains(&id);
         let kind = if let Some(i) = o.get("image").and_then(|v| v.as_str()) { Kind::Image { model: i.to_string() }
             } else if let Some(p) = o.get("particle").and_then(|v| v.as_str()) { Kind::Particle { file: p.to_string(), ov: o.get("instanceoverride").and_then(|v| v.as_object()).map(|m| m.iter().filter_map(|(k, v)| Some((k.clone(), props.floats(Some(v))?))).collect()).unwrap_or_default() }
-            } else if let Some(s) = o.get("sound").and_then(|v| v.as_array()) { Kind::Sound { files: s.iter().filter_map(|x| x.as_str().map(String::from)).collect() }
+            } else if let Some(s) = o.get("sound").and_then(|v| v.as_array()) { Kind::Sound(SoundDef::parse(o, s, props))
             } else if o.get("text").is_some() && o.get("font").is_some() { match crate::text::parse(o, &|v| props.resolve(v)) { Some(t) => Kind::Text(Box::new(t)), None => Kind::Group }
             } else if o.get("light").is_some() { Kind::Light
             } else if let Some(m) = o.get("model").and_then(|v| v.as_str()) {
@@ -365,7 +391,7 @@ pub fn report(vfs: &Vfs, s: &Scene) -> Value {
             },
             Kind::Particle { file, .. } => { particles += 1; gaps.extend(particle_gaps(vfs, file)); },
             Kind::Other(k) => unsupported_layers.push(format!("{} ({})", o.name, k)),
-            Kind::Sound { .. } => sounds += 1,
+            Kind::Sound(..) => sounds += 1,
             Kind::Light => lights += 1,
             _ => {}
         }
@@ -452,6 +478,28 @@ mod tests {
         assert_eq!(r["capability"]["status"], "partial");
     }
 
+    fn sound_metadata_and_visibility() {
+        let project = json!({"general": {"properties": {"loudness": {"value": 0.25}}}});
+        let props = Props::load(&project, &[("loudness".into(), "0.6".into())]);
+        let scene = parse(&json!({"general": {"orthogonalprojection": {"width": 100, "height": 100}}, "objects": [
+            {"id": 1, "sound": ["a.mp3", "b.ogg"], "playbackmode": "random", "mintime": 2, "maxtime": 4,
+             "startsilent": true, "volume": {"user": "loudness", "value": 0.1}},
+            {"id": 2, "sound": ["c.wav"]},
+            {"id": 3, "visible": false},
+            {"id": 4, "parent": 3, "sound": ["hidden.mp3"]}
+        ]}), &props).unwrap();
+        assert_eq!(scene.objects.len(), 2);
+        let Kind::Sound(sound) = &scene.objects[0].kind else { panic!("expected sound") };
+        assert_eq!(sound.files, ["a.mp3", "b.ogg"]);
+        assert_eq!(sound.playback_mode, "random");
+        assert!(sound.start_silent);
+        assert_eq!((sound.min_time, sound.max_time, sound.volume), (2.0, 4.0, 0.6));
+        let Kind::Sound(defaults) = &scene.objects[1].kind else { panic!("expected sound") };
+        assert_eq!(defaults.playback_mode, "single");
+        assert!(!defaults.start_silent);
+        assert_eq!((defaults.min_time, defaults.max_time, defaults.volume), (1.0, 5.0, 1.0));
+        assert!(scene.hidden.iter().any(|o| matches!(&o.kind, Kind::Sound(_))));
+    }
     #[test]
     fn string_and_wrapped_refraction_marks_particle_partial() {
         for value in [json!("1"), json!({"value":"1"}), json!(1)] {

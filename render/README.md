@@ -81,6 +81,22 @@ must be verified by rendering (a rejected half-float attachment logs a fallback 
 Exit code 3 continues to mean an unrenderable scene; a renderable scene with omissions exits 0.
 `--make-test-scene DIR` writes a synthetic scene used by the tests.
 
+### Scene sound objects
+
+Visible `loop` sounds play continuously; `single` sounds play once. Both use
+the first file; objects containing multiple files and `random` playback are
+currently skipped with a note. Objects with `startsilent: true` remain silent
+because their triggers require SceneScript; one note reports their count.
+Hidden objects are silent. Scene sounds share one Pulse stream, obey `--silent`
+and `--volume`, and pause with the wallpaper. Hidden preloaded wallpapers do
+not play until shown. Files are limited to 16 MiB compressed and 60 seconds
+decoded; at most 32 voices are used. Failures are logged and skipped. Decoding
+uses a private temporary file in `XDG_RUNTIME_DIR` (or the system temporary
+directory) that is deleted after decoding.
+
+For a synthetic audio fixture, use `--make-test-scene DIR --with-tone`; the
+default generated scene is unchanged.
+
 Debugging (environment): `WF_MAXFX=n` applies only the first n effects of each layer, `WF_ONLYFX=i` only effect i,
 `WF_PASSN=n` only the first n passes of an effect, `WF_DUMP_ALL=dir` writes every translated shader to a folder.
 
