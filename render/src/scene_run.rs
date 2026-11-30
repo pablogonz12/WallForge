@@ -217,7 +217,8 @@ pub fn run(args: Args) {
         if !paused && app.cb_ready && retry.ready(now) && (dirty || ((engine.animated || engine.audio_dirty) && now >= next_due)) {
             engine.tick();
             let hid = crate::HIDDEN.load(Ordering::SeqCst);
-            if retry.record(engine.draw(), now) {
+            let result = engine.draw();
+            if retry.record(result, Instant::now()) {
                 if !hid {
                     surface.frame(&qh, ());
                     if unsafe { eglSwapBuffers(dpy, esurf) } == 0 {
