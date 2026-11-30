@@ -52,6 +52,17 @@ background layers, screenshot changes and clean SIGTERM exits. Set
 graphical session without `--force`; a disposable container is recommended.
 This does not test physical displays, hardware acceleration or Hyprland.
 
+CI also compares a generated 320x180 scene against `tests/golden/scene.png`,
+using Mesa llvmpipe and surfaceless EGL (no compositor). With Python Pillow and
+Mesa installed, run `python tools/golden-render.py render/target/release/wallforge-render`.
+The check writes the capture and, on mismatch, an amplified diff to `golden-output/`.
+It allows a mean channel difference of 0.1 and at most 0.1% of pixels with any
+channel differing by more than 3. Three CI-container captures were identical;
+the small allowance is for Mesa rounding differences. To deliberately update the
+reference after reviewing an intended rendering change, run the same command with
+`--update` in an Arch container with Mesa software rendering, then review the PNG.
+This synthetic test does not replace checking real wallpapers.
+
 Scene rendering is checked against real wallpapers, because that is where the surprises are. You need some scene
 wallpapers installed through Steam.
 
