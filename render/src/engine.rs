@@ -23,8 +23,8 @@ void main(){ vec4 c = texture(t, uv); o = vec4(c.rgb * tint.rgb, c.a * tint.a); 
 
 fn compile(kind: u32, src: &str) -> Result<u32, String> {
     unsafe {
+        let c = CString::new(src).map_err(|_| "shader source contains a NUL byte".to_string())?;
         let s = gl::CreateShader(kind);
-        let c = CString::new(src).unwrap();
         gl::ShaderSource(s, 1, &c.as_ptr(), std::ptr::null());
         gl::CompileShader(s);
         let mut ok = 0; gl::GetShaderiv(s, gl::COMPILE_STATUS, &mut ok);
@@ -40,7 +40,7 @@ fn compile(kind: u32, src: &str) -> Result<u32, String> {
 pub fn link(vs: &str, fs: &str) -> Result<u32, String> {
     unsafe {
         let v = compile(gl::VERTEX_SHADER, vs).map_err(|e| format!("vertex: {e}"))?;
-        let f = compile(gl::FRAGMENT_SHADER, fs).map_err(|e| format!("fragment: {e}"))?;
+        let f = match compile(gl::FRAGMENT_SHADER, fs) { Ok(f) => f, Err(e) => { gl::DeleteShader(v); return Err(format!("fragment: {e}")) } };
         let p = gl::CreateProgram();
         gl::AttachShader(p, v); gl::AttachShader(p, f);
         gl::BindAttribLocation(p, 0, c"a_Position".as_ptr());
@@ -51,12 +51,13 @@ pub fn link(vs: &str, fs: &str) -> Result<u32, String> {
         if ok == 0 {
             let mut buf = [0u8; 2048]; let mut n = 0;
             gl::GetProgramInfoLog(p, 2048, &mut n, buf.as_mut_ptr() as *mut _);
+            gl::DeleteProgram(p);
             return Err(format!("link: {}", String::from_utf8_lossy(&buf[..n as usize]).trim()));
         }
         Ok(p)
     }
 }
-fn loc(p: u32, n: &str) -> i32 { let c = CString::new(n).unwrap(); unsafe { gl::GetUniformLocation(p, c.as_ptr()) } }
+fn loc(p: u32, n: &str) -> i32 { let Ok(c) = CString::new(n) else { return -1 }; unsafe { gl::GetUniformLocation(p, c.as_ptr()) } }
 
 #[derive(Clone, Copy)]
 struct Target { tex: u32, fbo: u32, w: i32, h: i32 }
