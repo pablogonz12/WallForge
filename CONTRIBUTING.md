@@ -45,12 +45,13 @@ scratch folder: `XDG_CONFIG_HOME=/tmp/wf-test ./wallforge.sh`.
 
 For an isolated compositor smoke test, build the renderer and run
 `tools/smoke-wlroots.sh /path/to/wallforge-render` as a non-root user. It needs
-Sway, grim, ffmpeg, Python 3 and Mesa EGL/GLES. It starts a private headless
-Sway with pixman and checks synthetic scene and software-decoded video
-background layers, screenshot changes and clean SIGTERM exits. Set
+the compositor, grim, ffmpeg, Python 3 and Mesa EGL/GLES. It starts a private headless
+compositor with pixman and checks synthetic scene and software-decoded video
+background layers, screenshot changes and clean SIGTERM exits. `SMOKE_COMPOSITOR`
+picks `sway` (default), `labwc` or `wayfire`; CI runs all three. Set
 `SMOKE_LOG_DIR` to retain screenshots and logs. It refuses to run from a
 graphical session without `--force`; a disposable container is recommended.
-This does not test physical displays, hardware acceleration or Hyprland.
+This does not test physical displays, hardware acceleration, niri, KDE or Hyprland.
 
 Scene rendering is checked against real wallpapers, because that is where the surprises are. You need some scene
 wallpapers installed through Steam.

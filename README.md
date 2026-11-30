@@ -158,7 +158,7 @@ Keyboard: `Ctrl+F` search · `Ctrl+R` random wallpaper · `Ctrl+Shift+N` rotate 
 
   | Desktop | How it draws | Tested |
   |---|---|---|
-  | niri, Hyprland, Sway, river, Wayfire, labwc | `wlr-layer-shell` | niri |
+  | niri, Hyprland, Sway, river, Wayfire, labwc | `wlr-layer-shell` | niri; Sway, labwc and Wayfire in headless CI |
   | KDE Plasma (Wayland) | `wlr-layer-shell` (KWin has implemented it since Plasma 5.20) | KWin 6.8 |
   | GNOME 51 | the bundled GNOME Shell extension (Settings > Setup > Install GNOME extension, or `install.sh`; log out and in once) | GNOME Shell 51, video wallpapers, headless |
 
