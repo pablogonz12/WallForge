@@ -51,6 +51,8 @@ seat seat0 fallback true
 CONFIG
     sway --unsupported-gpu -c "$work/sway.conf" -d >"$logs/sway.log" 2>&1 & spid=$! ;;
 labwc)
+    # labwc has no switch to turn Xwayland off; with persistence off it only listens and starts Xwayland if an X11
+    # client connects, which this test never does. A forced kill can leave a stale /tmp/.X<n>-lock behind.
     mkdir -p "$work/labwc"
     printf '<?xml version="1.0"?>\n<labwc_config><core><xwaylandPersistence>no</xwaylandPersistence></core></labwc_config>\n' \
         > "$work/labwc/rc.xml"
