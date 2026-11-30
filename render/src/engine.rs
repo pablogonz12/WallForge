@@ -40,7 +40,7 @@ fn compile(kind: u32, src: &str) -> Result<u32, String> {
 pub fn link(vs: &str, fs: &str) -> Result<u32, String> {
     unsafe {
         let v = compile(gl::VERTEX_SHADER, vs).map_err(|e| format!("vertex: {e}"))?;
-        let f = compile(gl::FRAGMENT_SHADER, fs).map_err(|e| format!("fragment: {e}"))?;
+        let f = match compile(gl::FRAGMENT_SHADER, fs) { Ok(f) => f, Err(e) => { gl::DeleteShader(v); return Err(format!("fragment: {e}")) } };
         let p = gl::CreateProgram();
         gl::AttachShader(p, v); gl::AttachShader(p, f);
         gl::BindAttribLocation(p, 0, c"a_Position".as_ptr());
@@ -51,6 +51,7 @@ pub fn link(vs: &str, fs: &str) -> Result<u32, String> {
         if ok == 0 {
             let mut buf = [0u8; 2048]; let mut n = 0;
             gl::GetProgramInfoLog(p, 2048, &mut n, buf.as_mut_ptr() as *mut _);
+            gl::DeleteProgram(p);
             return Err(format!("link: {}", String::from_utf8_lossy(&buf[..n as usize]).trim()));
         }
         Ok(p)
