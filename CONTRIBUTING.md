@@ -64,6 +64,13 @@ reference after reviewing an intended rendering change, run the same command wit
 `--update` in an Arch container with Mesa software rendering, then review the PNG.
 This synthetic test does not replace checking real wallpapers.
 
+Run `python tools/bloom-render.py render/target/release/wallforge-render` in the same
+container for generated, asset-free bloom behavior checks. Standard bloom is an
+independently implemented LDR approximation, not a match for Wallpaper Engine or HDR.
+The opt-in GL resource and resize check is
+`WF_TEST_SURFACELESS=1 EGL_PLATFORM=surfaceless LIBGL_ALWAYS_SOFTWARE=1 cargo test --release --manifest-path render/Cargo.toml bloom_gl_tests -- --test-threads=1`;
+run it in the disposable container, not in a live session.
+
 Scene rendering is checked against real wallpapers, because that is where the surprises are. You need some scene
 wallpapers installed through Steam.
 

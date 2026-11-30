@@ -384,7 +384,7 @@ What is next, roughly in order. Each item has an issue; a thumbs-up there is how
 - [**Sound layers**](https://github.com/pgm1207/WallForge/issues/2): 25 of the 77 scenes in our test library carry sound objects that are silent today.
 - [**SceneScript**](https://github.com/pgm1207/WallForge/issues/3): run the scripts scenes use for clocks, media panels and scripted camera moves.
 - [**Puppet (mesh) animation**](https://github.com/pgm1207/WallForge/issues/4) for character scenes.
-- [**Bloom and HDR**](https://github.com/pgm1207/WallForge/issues/5) post-processing matching Wallpaper Engine's look.
+- [**Bloom and HDR**](https://github.com/pgm1207/WallForge/issues/5): standard scene bloom is an LDR approximation; HDR and matching Wallpaper Engine's look remain unsupported.
 - [**More packages**](https://github.com/pgm1207/WallForge/issues/6): AUR (waiting on AUR registration), Flatpak, Fedora COPR.
 
 Smaller tasks that fit a first contribution are labelled

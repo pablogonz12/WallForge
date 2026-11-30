@@ -15,6 +15,44 @@ use wayland_protocols::wp::fractional_scale::v1::client::wp_fractional_scale_man
 use wayland_protocols::wp::viewporter::client::wp_viewporter;
 use wayland_protocols_wlr::layer_shell::v1::client::zwlr_layer_surface_v1;
 
+struct DrawRetry { due: Option<Instant>, delay: Duration }
+impl DrawRetry {
+    fn new() -> Self { Self { due: None, delay: Duration::from_millis(100) } }
+    fn ready(&self, now: Instant) -> bool { self.due.map_or(true, |due| now >= due) }
+    fn record(&mut self, result: Result<(), &'static str>, now: Instant) -> bool {
+        match result {
+            Ok(()) => { self.due = None; self.delay = Duration::from_millis(100); true }
+            Err(e) => {
+                if self.due.is_none() { eprintln!("wallforge-render: {e}; retrying"); }
+                self.due = Some(now + self.delay);
+                self.delay = (self.delay * 2).min(Duration::from_secs(5));
+                false
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod retry_tests {
+    use super::*;
+    #[test]
+    fn failed_frame_is_not_presented_and_retries_are_bounded() {
+        let mut retry = DrawRetry::new();
+        let now = Instant::now();
+        let (mut swaps, mut ready) = (0, false);
+        if retry.record(Err("test"), now) { swaps += 1; ready = true; }
+        assert_eq!((swaps, ready), (0, false));
+        assert!(!retry.ready(now + Duration::from_millis(99)));
+        assert!(retry.ready(now + Duration::from_millis(100)));
+        for _ in 0..20 { assert!(!retry.record(Err("test"), now)); }
+        assert_eq!(retry.delay, Duration::from_secs(5));
+        if retry.record(Ok(()), now) { swaps += 1; ready = true; }
+        assert_eq!((swaps, ready), (1, true));
+        assert!(retry.ready(now));
+        assert_eq!(retry.delay, Duration::from_millis(100));
+    }
+}
+
 /// Is `bg` a directory whose project.json says type "scene"?
 pub fn is_scene(bg: &Path) -> bool {
     if !bg.is_dir() { return false; }
@@ -155,6 +193,7 @@ pub fn run(args: Args) {
     let mut shown = 0u64;
     let mut was_hidden = false;
     let mut was_paused = false;
+    let mut retry = DrawRetry::new();
     while !STOP.load(Ordering::SeqCst) && !app.closed {
         if let Some(d) = args.duration { if start.elapsed().as_secs_f64() >= d { break; } }
         if let Err(e) = queue.dispatch_pending(&mut app) { eprintln!("wallforge-render: wayland error ({e}); exiting"); break; }
@@ -175,16 +214,23 @@ pub fn run(args: Args) {
         if paused { app.cb_ready = false; was_paused = true; }
         else if was_paused { was_paused = false; app.cb_ready = true; dirty = true; next_due = Instant::now(); }
         let now = Instant::now();
-        if !paused && app.cb_ready && (dirty || ((engine.animated || engine.audio_dirty) && now >= next_due)) {
+        if !paused && app.cb_ready && retry.ready(now) && (dirty || ((engine.animated || engine.audio_dirty) && now >= next_due)) {
             engine.tick();
             let hid = crate::HIDDEN.load(Ordering::SeqCst);
-            if !hid { surface.frame(&qh, ()); }
-            app.cb_ready = false;
-            engine.draw();
-            if !hid { unsafe { eglSwapBuffers(dpy, esurf); } } else { was_hidden = true; }
-            dirty = false; shown += 1;
-            if shown == 1 { if let Some(r) = &app.ready_file { let _ = std::fs::write(r, "1"); } }
-            next_due = if next_due + period < now { now + period } else { next_due + period };
+            let result = engine.draw();
+            if retry.record(result, Instant::now()) {
+                if !hid {
+                    surface.frame(&qh, ());
+                    if unsafe { eglSwapBuffers(dpy, esurf) } == 0 {
+                        eprintln!("wallforge-render: EGL swap failed; exiting"); break;
+                    }
+                    shown += 1;
+                    if shown == 1 { if let Some(r) = &app.ready_file { let _ = std::fs::write(r, "1"); } }
+                } else { was_hidden = true; }
+                app.cb_ready = false;
+                dirty = false;
+                next_due = if next_due + period < now { now + period } else { next_due + period };
+            } else { dirty = true; }
         }
         if let Err(e) = conn.flush() { eprintln!("wallforge-render: lost connection to the compositor ({e}); exiting"); break; }
         if let Some(guard) = queue.prepare_read() {
@@ -192,7 +238,10 @@ pub fn run(args: Args) {
                            libc::pollfd { fd: sig_pipe[0], events: libc::POLLIN, revents: 0 }];
             let now = Instant::now();
             let mut deadline: Option<Instant> = None;
-            if (engine.animated || engine.audio_dirty) && app.cb_ready { deadline = Some(next_due); }
+            if !paused && app.cb_ready {
+                if let Some(d) = retry.due { deadline = Some(d); }
+                else if engine.animated || engine.audio_dirty { deadline = Some(next_due); }
+            }
             if let Some(d) = engine.text_deadline() { deadline = Some(deadline.map_or(d, |x| x.min(d))); }
             if let Some(d) = args.duration {
                 let e = start + Duration::from_secs_f64(d);
@@ -263,7 +312,7 @@ fn screenshot(args: &Args, vfs: Vfs, scn: Scene, path: &Path) {
     for i in 0..3 {
         engine.set_time(Some(if i < 2 { (t - 0.05 * (2 - i) as f32).max(0.0) } else { t }));
         engine.tick();
-        engine.draw();
+        if let Err(e) = engine.draw() { fatal(&format!("screenshot: {e}")); }
     }
     let mut px = vec![0u8; (w * h * 4) as usize];
     unsafe {

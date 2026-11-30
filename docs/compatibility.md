@@ -47,7 +47,8 @@ not listed here, please [report it](troubleshooting.md#reporting-a-wallpaper-tha
 | Camera shake, camera paths | No |
 | Puppet warp animation (bone-animated characters) | No; such layers are reported as unsupported |
 | Lighting, reflections, 3D models | No |
-| Bloom and HDR post-processing | No |
+| Standard scene bloom | Approximate LDR glow; enable, strength, threshold and tint supported; no external assets required |
+| HDR post-processing | No |
 
 "Works" in the app means the wallpaper starts and nothing was skipped. It does not prove the picture is identical to
 Wallpaper Engine. The renderer is tested against a library of real Workshop scenes by comparing each render with the
