@@ -38,6 +38,7 @@ void main(){ vec4 base=texture(t,uv); vec3 glow=vec3(0.0); float total=0.0;
 thread_local! {
     static FAIL_BLOOM_SHADER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static FAIL_SCENE_FBO: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static FAIL_MAIN_WHILE_SCENE_EXISTS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 fn compile(kind: u32, src: &str) -> Result<u32, String> {
@@ -102,6 +103,7 @@ impl Target {
         }
     }
     fn bytes(&self) -> usize { self.w as usize * self.h as usize * 4 }
+    fn complete(&self) -> bool { self.tex != 0 && self.fbo != 0 && unsafe { gl::CheckFramebufferStatus(gl::FRAMEBUFFER) } == gl::FRAMEBUFFER_COMPLETE }
     fn free(&self) { unsafe { gl::DeleteFramebuffers(1, &self.fbo); gl::DeleteTextures(1, &self.tex); } }
 }
 
@@ -154,6 +156,7 @@ pub struct Engine {
     spec: crate::audiocap::Snapshot,
     bloom_prog: u32,
     bloom_uniforms: Option<BloomUniforms>,
+    bloom_suspended: bool,
     context: crate::egl::EGLContext,
 }
 
@@ -163,6 +166,7 @@ impl Drop for Engine {
         // Both renderer entry points drop Engine before unbinding EGL.
         if unsafe { crate::egl::eglGetCurrentContext() } == self.context && !self.context.is_null() {
             if let Some(rt) = self.scene_rt.take() { rt.free(); }
+            if let Some(rt) = self.main_rt.take() { rt.free(); }
             if self.bloom_prog != 0 { unsafe {
                 let mut current = 0; gl::GetIntegerv(gl::CURRENT_PROGRAM, &mut current);
                 if current as u32 == self.bloom_prog { gl::UseProgram(0); }
@@ -249,11 +253,11 @@ mod bloom_gl_tests {
             let u = e.bloom_uniforms.as_ref().unwrap();
             assert!([u.texture, u.step, u.threshold, u.strength, u.tint].iter().all(|&loc| loc >= 0));
             assert_eq!((e.scene_rt.unwrap().w, e.scene_rt.unwrap().h), (64, 64));
-            e.draw();
+            e.draw().unwrap();
             e.resize((32, 48));
             let rt = e.scene_rt.unwrap();
             assert_eq!((rt.w, rt.h), (32, 48));
-            e.draw();
+            e.draw().unwrap();
             assert_eq!(gl::GetError(), gl::NO_ERROR);
             drop(e);
             assert_eq!(gl::IsFramebuffer(rt.fbo), gl::FALSE);
@@ -276,7 +280,7 @@ mod bloom_gl_tests {
                 Engine::new(Vfs { pkg: Some(pkg), dir: std::path::PathBuf::new(), assets: None }, scn, (64, 64), Scaling::Fit).unwrap()
             };
             let pixels = |e: &mut Engine| {
-                e.draw();
+                e.draw().unwrap();
                 gl::BindFramebuffer(gl::FRAMEBUFFER, 0);
                 let mut data = vec![0u8; 64 * 64 * 4];
                 gl::ReadPixels(0, 0, 64, 64, gl::RGBA, gl::UNSIGNED_BYTE, data.as_mut_ptr() as *mut _);
@@ -307,6 +311,45 @@ mod bloom_gl_tests {
             assert!(pixels(&mut failed)[(32 * 64 + 32) * 4] > 200, "shader fallback must retain the scene");
             assert_eq!(failed.frame_state[1], 2, "fullscreen effect still runs with a valid scene source");
             drop(failed);
+
+            let mut baseline = make(false, false);
+            baseline.resize((32, 32)); baseline.set_screen((64, 64));
+            let scaled_expected = pixels(&mut baseline);
+            drop(baseline);
+            let mut constrained = make(false, true);
+            constrained.resize((32, 32)); constrained.set_screen((64, 64));
+            assert!(constrained.scene_rt.is_some());
+            FAIL_MAIN_WHILE_SCENE_EXISTS.with(|v| v.set(true));
+            let scaled_actual = pixels(&mut constrained);
+            FAIL_MAIN_WHILE_SCENE_EXISTS.with(|v| v.set(false));
+            assert_eq!(scaled_actual, scaled_expected, "scaled fallback must preserve the unprocessed scene");
+            assert!(constrained.scene_rt.is_none() && constrained.main_rt.is_some());
+            assert!(constrained.notes.iter().any(|n| n.contains("disabling bloom and retrying")));
+            constrained.set_screen((32, 32));
+            assert!(constrained.scene_rt.is_some() && constrained.main_rt.is_none());
+            constrained.draw().unwrap();
+            drop(constrained);
+
+            let mut startup = make(false, true);
+            startup.set_screen((32, 32));
+            FAIL_MAIN_WHILE_SCENE_EXISTS.with(|v| v.set(true));
+            let startup_pixels = pixels(&mut startup);
+            FAIL_MAIN_WHILE_SCENE_EXISTS.with(|v| v.set(false));
+            assert!(startup.scene_rt.is_none() && startup.main_rt.is_some());
+            assert!(startup_pixels[(16 * 64 + 16) * 4] > 200, "startup fallback must retain the scene");
+            drop(startup);
+
+            let mut required = make(true, true);
+            required.resize((32, 32)); required.set_screen((64, 64));
+            FAIL_MAIN_WHILE_SCENE_EXISTS.with(|v| v.set(true));
+            assert!(required.draw().is_err());
+            FAIL_MAIN_WHILE_SCENE_EXISTS.with(|v| v.set(false));
+            assert!(required.scene_rt.is_some() && required.main_rt.is_none(), "do not discard a fullscreen effect's required source");
+            required.draw().unwrap();
+            let main = required.main_rt.unwrap();
+            drop(required);
+            assert_eq!(gl::IsFramebuffer(main.fbo), gl::FALSE);
+            assert_eq!(gl::IsTexture(main.tex), gl::FALSE);
             eglMakeCurrent(d, null, null, null);
             eglDestroySurface(d, surface);
         }
@@ -329,7 +372,7 @@ impl Engine {
         let mut e = Engine { layers: vec![], prog, u_mvp: loc(prog, "mvp"), u_size: loc(prog, "size"), u_tint: loc(prog, "tint"), u_pm: loc(prog, "pm"), u_flip: loc(prog, "flip"), u_uvs: loc(prog, "uvs"), u_uvo: loc(prog, "uvo"),
             vao, view: scene::ident(), clear: scene.clear, scene_wh: (scene.width, scene.height), animated: false, audio_dirty: false, vram: 0, notes: vec![], scene_rt: None, white: 0, black: 0,
             out, screen: out, main_rt: None, scaling, vfs, scene, shader_cache: HashMap::new(), t0: std::time::Instant::now(), time_override: None, videos: vec![], texts: vec![], parts: Default::default(), prov: HashMap::new(), frame_state: vec![], frame_tex: vec![], frame_pre: vec![],
-            audio: None, audio_tried: false, spec: crate::audiocap::Snapshot::ZERO, bloom_prog: 0, bloom_uniforms: None,
+            audio: None, audio_tried: false, spec: crate::audiocap::Snapshot::ZERO, bloom_prog: 0, bloom_uniforms: None, bloom_suspended: false,
             context: unsafe { crate::egl::eglGetCurrentContext() } };
         if e.scene.bloom.is_some() {
             #[cfg(test)]
@@ -359,7 +402,14 @@ impl Engine {
     pub fn resize(&mut self, out: (i32, i32)) { if out != self.out { self.out = out; self.rebuild(); } }
 
     /// Size of the surface we present to (the layer surface); differs from `out` when rendering scaled.
-    pub fn set_screen(&mut self, screen: (i32, i32)) { self.screen = (screen.0.max(1), screen.1.max(1)); }
+    pub fn set_screen(&mut self, screen: (i32, i32)) {
+        self.screen = (screen.0.max(1), screen.1.max(1));
+        if self.screen == self.out && self.bloom_suspended {
+            if let Some(rt) = self.main_rt.take() { rt.free(); }
+            self.bloom_suspended = false;
+            self.allocate_scene_target();
+        }
+    }
 
 
     /// World matrix of a hidden layer (parents may be hidden as well): producers are drawn at their real place.
@@ -395,6 +445,20 @@ impl Engine {
 
     fn note(&mut self, s: String) { eprintln!("wallforge-render: {s}"); self.notes.push(s); }
 
+    fn allocate_scene_target(&mut self) {
+        let rt = Target::new(self.out.0.max(1), self.out.1.max(1));
+        #[cfg(test)]
+        if FAIL_SCENE_FBO.with(|v| v.get()) { unsafe {
+            gl::FramebufferTexture2D(gl::FRAMEBUFFER, gl::COLOR_ATTACHMENT0, gl::TEXTURE_2D, 0, 0);
+        } }
+        if rt.complete() {
+            self.vram += rt.bytes(); self.scene_rt = Some(rt);
+        } else {
+            rt.free();
+            self.note("note: scene framebuffer unavailable; bloom disabled and fullscreen scene effects skipped".into());
+        }
+    }
+
     /// (Re)build all GPU resources for the current output size (texture mips / FBO sizes depend on it).
     fn rebuild(&mut self) {
         // free the previous layers' buffers once each (the effect pool shares slots between layers)
@@ -409,6 +473,7 @@ impl Engine {
             }
         }
         if let Some(rt) = self.scene_rt.take() { rt.free(); }
+        self.bloom_suspended = false;
         self.videos.clear(); self.texts.clear(); self.layers.clear(); self.parts.clear(); self.vram = 0; self.animated = false;
         self.prov.clear(); self.frame_state.clear(); self.frame_tex.clear();
         if let Some(rt) = self.main_rt.take() { rt.free(); }
@@ -497,17 +562,7 @@ impl Engine {
             if matches!(o.kind, Kind::Image { .. }) { self.prov.insert(o.id, li); }
         }
         if self.layers.iter().any(|l| l.full) || self.bloom_prog != 0 {
-            let rt = Target::new(self.out.0.max(1), self.out.1.max(1));
-            #[cfg(test)]
-            if FAIL_SCENE_FBO.with(|v| v.get()) { unsafe {
-                gl::FramebufferTexture2D(gl::FRAMEBUFFER, gl::COLOR_ATTACHMENT0, gl::TEXTURE_2D, 0, 0);
-            } }
-            if unsafe { gl::CheckFramebufferStatus(gl::FRAMEBUFFER) } == gl::FRAMEBUFFER_COMPLETE {
-                self.vram += rt.bytes(); self.scene_rt = Some(rt);
-            } else {
-                rt.free();
-                self.note("note: scene framebuffer unavailable; bloom disabled and fullscreen scene effects skipped".into());
-            }
+            self.allocate_scene_target();
         }
         for (k, t) in cache { if let Some(t) = t { if std::env::var("WF_DBG").is_ok() { eprintln!("vram: cached {k} {:.1} MiB {}x{}", t.bytes as f64 / 1048576.0, t.w, t.h); } self.vram += t.bytes; } }
         let mut missing: Vec<String> = vec![];
@@ -776,7 +831,7 @@ impl Engine {
         }
     }
 
-    pub fn draw(&mut self) {
+    pub fn draw(&mut self) -> Result<(), &'static str> {
         let t = self.time_override.unwrap_or_else(|| self.t0.elapsed().as_secs_f32());
         // When `screen != out` the whole frame is composed into an internal-size target, then blitted up.
         let scaled = self.screen != self.out;
@@ -785,7 +840,25 @@ impl Engine {
                 Some(rt) if rt.w == self.out.0 && rt.h == self.out.1 => rt.fbo,
                 _ => {
                     if let Some(old) = self.main_rt.take() { old.free(); }
-                    let rt = Target::new(self.out.0.max(1), self.out.1.max(1));
+                    let mut rt = Target::new(self.out.0.max(1), self.out.1.max(1));
+                    #[cfg(test)]
+                    if self.scene_rt.is_some() && FAIL_MAIN_WHILE_SCENE_EXISTS.with(|v| v.get()) { unsafe {
+                        gl::FramebufferTexture2D(gl::FRAMEBUFFER, gl::COLOR_ATTACHMENT0, gl::TEXTURE_2D, 0, 0);
+                    } }
+                    if !rt.complete() && self.scene_rt.is_some() && !self.layers.iter().any(|l| l.full) {
+                        rt.free();
+                        let bloom_rt = self.scene_rt.take().unwrap();
+                        self.vram = self.vram.saturating_sub(bloom_rt.bytes());
+                        bloom_rt.free();
+                        self.bloom_suspended = true;
+                        self.note("note: presentation framebuffer unavailable; disabling bloom and retrying".into());
+                        rt = Target::new(self.out.0.max(1), self.out.1.max(1));
+                    }
+                    if !rt.complete() {
+                        rt.free();
+                        unsafe { gl::BindFramebuffer(gl::FRAMEBUFFER, 0); }
+                        return Err("presentation framebuffer unavailable");
+                    }
                     self.main_rt = Some(rt);
                     rt.fbo
                 }
@@ -874,6 +947,7 @@ impl Engine {
                 gl::BindFramebuffer(gl::FRAMEBUFFER, 0);
             }
         }
+        Ok(())
     }
 
     fn draw_parts(&mut self, at: usize, fbo: u32) { if self.parts.is_empty() { return; } self.parts.draw(at, &self.view, fbo, self.out); unsafe { gl::BindVertexArray(self.vao); } }
