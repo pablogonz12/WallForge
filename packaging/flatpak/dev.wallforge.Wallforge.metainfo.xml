@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>dev.wallforge.Wallforge</id>
+  <name>WallForge</name>
+  <summary>Manage Wallpaper Engine wallpapers on Wayland</summary>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>MIT</project_license>
+  <description>
+    <p>Browse and configure Wallpaper Engine wallpapers. Native scene and video rendering requires a Wayland compositor that permits the application's layer-shell surfaces.</p>
+  </description>
+  <launchable type="desktop-id">dev.wallforge.Wallforge.desktop</launchable>
+  <url type="homepage">https://github.com/pablogonz12/WallForge</url>
+  <releases>
+    <release version="0.9.0" date="2026-11-30"/>
+  </releases>
+</component>

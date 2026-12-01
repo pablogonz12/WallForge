@@ -14,7 +14,10 @@ OWN_ASSETS = DATA / "wallforge/assets"  # assets fetched by wallforge itself
 
 
 def steam_roots() -> list[Path]:
-    cands = [os.environ.get("WALLFORGE_STEAM"), DATA / "Steam", HOME / ".steam/steam", HOME / ".steam/root",
+    cands = [os.environ.get("WALLFORGE_STEAM"), DATA / "Steam",
+             # The host Steam data location remains outside a Flatpak app's
+             # private XDG_DATA_HOME even when xdg-data/Steam is shared.
+             HOME / ".local/share/Steam", HOME / ".steam/steam", HOME / ".steam/root",
              HOME / ".var/app/com.valvesoftware.Steam/.local/share/Steam",
              HOME / ".var/app/com.valvesoftware.Steam/data/Steam", HOME / "snap/steam/common/.local/share/Steam"]
     seen, out = set(), []

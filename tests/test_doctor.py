@@ -75,6 +75,23 @@ class ChecksTests(unittest.TestCase):
 
 
 
+class FlatpakSessionTests(unittest.TestCase):
+    def test_restricted_flatpak_compositor_is_warning_not_supported(self):
+        from unittest import mock
+
+        for desktop in ("niri", "sway", "Hyprland"):
+            with self.subTest(desktop=desktop), mock.patch.dict("os.environ", {
+                "FLATPAK_ID": "dev.wallforge.Wallforge",
+                "XDG_CURRENT_DESKTOP": desktop,
+                "XDG_SESSION_TYPE": "wayland",
+                "WAYLAND_DISPLAY": "wayland-1"
+            }, clear=True):
+                status, message = doctor._session()
+                self.assertEqual(status, doctor.WARN)
+                self.assertIn("withholds layer-shell", message)
+                self.assertIn("host install", message)
+
+
 class WebOnlyRendererTests(unittest.TestCase):
     def test_explicit_managed_web_only_does_not_fail_doctor(self):
         from unittest import mock

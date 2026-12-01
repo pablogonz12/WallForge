@@ -22,6 +22,14 @@ class WebPlayerCapabilityTests(unittest.TestCase):
         }), mock.patch.dict(sys.modules, {"gi": None}):
             self.assertIn("layer-shell", webplayer.available())
 
+    def test_flatpak_on_restricted_compositor_reports_protocol_limitation(self):
+        for desktop in ("niri", "Sway", "Hyprland"):
+            with self.subTest(desktop=desktop), mock.patch.dict(os.environ, {
+                "FLATPAK_ID": "dev.wallforge.Wallforge", "XDG_CURRENT_DESKTOP": desktop,
+                "XDG_SESSION_DESKTOP": ""
+            }), mock.patch.dict(sys.modules, {"gi": None}):
+                self.assertIn("security context", webplayer.available())
+
     def test_supported_compositor_uses_installed_typelibs(self):
         gi = SimpleNamespace(require_version=mock.Mock())
         with mock.patch.dict(os.environ, {
