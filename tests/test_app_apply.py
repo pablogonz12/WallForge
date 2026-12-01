@@ -25,7 +25,7 @@ class ApplyTests(unittest.TestCase):
         self.cfg = SimpleNamespace(data={"ultrawide_on_16_9": True, "engine": {"preload_next": False}},
                                    update_outputs=mock.Mock())
         self.it = SimpleNamespace(id="1", broken="", ultrawide=False, kind="video")
-        self.window = SimpleNamespace(cfg=self.cfg, sel=self.it, _remember=mock.Mock(), _applied=mock.Mock())
+        self.window = SimpleNamespace(cfg=self.cfg, sel=self.it, _remember=mock.Mock(), _on_apply_finished=mock.Mock())
         self.engine = SimpleNamespace(use_native=lambda *_: True, start=mock.Mock(), stop=mock.Mock(),
                                       is_stopped=mock.Mock(return_value=False), mark_stopped=mock.Mock())
         self.monitors = mock.Mock(return_value=[{"name": "DP-1", "ident": "A"}, {"name": "DP-2", "ident": "B"}])
@@ -91,3 +91,65 @@ class ApplyTests(unittest.TestCase):
         self.pending[0]()
         self.assertEqual(self.cfg.update_outputs.call_args_list[-1].args, ({"DP-2": {"id": "1", "ident": "C"}}, changed))
         self.assertEqual(self.notifications[0][-1], "")
+
+
+class CompletionTests(unittest.TestCase):
+    def setUp(self):
+        tree = ast.parse((Path(__file__).resolve().parents[1] / "wallforge" / "app.py").read_text())
+        window = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "Window")
+        init = next(n for n in window.body if isinstance(n, ast.FunctionDef) and n.name == "__init__")
+        # Execute the actual literal state initializers, not a hand-written mock of the callback.
+        state = []
+        for node in init.body:
+            if isinstance(node, (ast.Assign, ast.AnnAssign)) and node.value is not None:
+                try:
+                    ast.literal_eval(node.value)
+                except (ValueError, TypeError):
+                    continue
+                state.append(node)
+        methods = [n for n in window.body if isinstance(n, ast.FunctionDef)
+                   and n.name in ("_on_apply_finished", "_remember", "_forget")]
+        ns = {"Adw": SimpleNamespace(Toast=lambda **kw: kw), "GLib": SimpleNamespace(timeout_add_seconds=mock.Mock()),
+              "time": SimpleNamespace(monotonic=lambda: 0)}
+        cls = type("Window", (), {})
+        instance = cls()
+        ns["self"] = instance
+        exec(compile(ast.fix_missing_locations(ast.Module(body=state + methods, type_ignores=[])), "app.py", "exec"), ns)
+        for method in methods:
+            setattr(cls, method.name, ns[method.name])
+        self.window = instance
+        self.window.toasts = SimpleNamespace(add_toast=mock.Mock())
+        self.window.refresh_playing = mock.Mock()
+        self.window._check_crash = mock.Mock()
+        self.ns = ns
+
+    def test_instance_state_does_not_shadow_completion(self):
+        callback = self.window._on_apply_finished
+        self.assertTrue(callable(callback))
+        self.assertIsInstance(self.window._applied_ids, dict)
+        self.assertFalse(callback(SimpleNamespace(title="Scene"), ["DP-1"], False))
+        self.window.refresh_playing.assert_called_once()
+        self.ns["GLib"].timeout_add_seconds.assert_called_once_with(3, self.window._check_crash, ["DP-1"])
+
+    def test_error_completion_is_callable_and_reports_error(self):
+        self.assertFalse(self.window._on_apply_finished(None, ["DP-1"], False, "start failed"))
+        self.window.toasts.add_toast.assert_called_once_with({"title": "start failed"})
+        self.ns["GLib"].timeout_add_seconds.assert_not_called()
+
+    def test_real_glib_accepts_initialized_callback(self):
+        try:
+            from gi.repository import GLib
+        except ImportError:
+            self.skipTest("GLib is not installed")
+        source = GLib.idle_add(self.window._on_apply_finished, None, [], True, "test error")
+        self.addCleanup(lambda: GLib.source_remove(source))
+        self.assertGreater(source, 0)
+
+    def test_no_constructor_attribute_shadows_a_window_method(self):
+        tree = ast.parse((Path(__file__).resolve().parents[1] / "wallforge" / "app.py").read_text())
+        window = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "Window")
+        methods = {n.name for n in window.body if isinstance(n, ast.FunctionDef)}
+        init = next(n for n in window.body if isinstance(n, ast.FunctionDef) and n.name == "__init__")
+        assigned = {n.attr for n in ast.walk(init) if isinstance(n, ast.Attribute) and isinstance(n.ctx, ast.Store)
+                    and isinstance(n.value, ast.Name) and n.value.id == "self"}
+        self.assertEqual(assigned & methods, set())

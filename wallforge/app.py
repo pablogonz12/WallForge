@@ -129,9 +129,15 @@ class Window(Adw.ApplicationWindow):
         self.edit_values: dict = {}
         self.dirty = False
         self.web_page = 1
+        self._web_generation = 0
+        self._library_generation = 0
+        self._preload_generation = 0
+        self._next_plan: dict[str, str] = {}
+        self._mons: list[dict] = []
+        self._live_sources: dict[str, int] = {}
         self.web_items: list[dict] = []
         self.known_ids: set[str] = set()
-        self._applied: dict[str, str] = {}  # output -> item id we last started (watchdog memory)
+        self._applied_ids: dict[str, str] = {}  # output -> item id we last started (watchdog memory)
         self._restarts: dict[str, list[float]] = {}  # output -> restart timestamps
         self._started: dict[str, float] = {}  # output -> when we last tried to start it
         self._crashed: set[str] = set()  # outputs given up on after repeated crashes
@@ -252,8 +258,6 @@ class Window(Adw.ApplicationWindow):
         return True
 
     def _has_ultrawide_monitor(self):
-        if not hasattr(self, "_mons") or not self._mons:
-            self._mons = monitors.outputs()
         return any(o["ultrawide"] for o in self._mons)
 
     def _hidden_reason(self, it: library.Item):
@@ -276,22 +280,50 @@ class Window(Adw.ApplicationWindow):
         self.lib_stack.set_visible_child_name("grid" if visible else "empty")
 
     def reload_library(self, toast=False):
-        self._mons = monitors.outputs()
-        self.items = library.scan()
+        self._library_generation += 1
+        request = self._library_generation
         mode = self.sort_dd.get_selected()
-        if mode == 1:
-            self.items.sort(key=lambda i: -(i.dir / "project.json").stat().st_mtime)
-        elif mode == 2:
-            fav = set(self.cfg.data["favorites"])
-            self.items.sort(key=lambda i: (i.id not in fav, i.title.lower()))
-        self.known_ids = {i.id for i in self.items}
+        favorites = set(self.cfg.data["favorites"])
+
+        def work():
+            try:
+                mons, items = monitors.outputs(), library.scan()
+                if mode == 1:
+                    def modified(item):
+                        try:
+                            return -(item.dir / "project.json").stat().st_mtime
+                        except OSError:  # a subscription can disappear during the scan
+                            return 0
+                    items.sort(key=modified)
+                elif mode == 2:
+                    items.sort(key=lambda item: (item.id not in favorites, item.title.lower()))
+                GLib.idle_add(self._library_loaded, request, items, mons, toast, "")
+            except Exception as e:
+                GLib.idle_add(self._library_loaded, request, [], [], toast, str(e))
+        threading.Thread(target=work, daemon=True).start()
+
+    def _library_loaded(self, request, items, mons, toast, error):
+        if request != self._library_generation:
+            return False
+        if error:
+            self.toasts.add_toast(Adw.Toast(title=f"Library scan failed: {error[:80]}"))
+            return False
+        self.items, self._mons = items, mons
+        self.known_ids = {item.id for item in items}
         child = self.flow.get_first_child()
         while child:
             nxt = child.get_next_sibling()
             self.flow.remove(child)
             child = nxt
-        active = {self._active_id(o["name"]) for o in monitors.outputs()}
-        for it in self.items:
+        active = {self._active_id(o["name"]) for o in mons}
+        self._update_hidden()
+        GLib.idle_add(self._append_library_cards, request, items, active, 0, toast)
+        return False
+
+    def _append_library_cards(self, request, items, active, offset, toast):
+        if request != self._library_generation:
+            return False
+        for it in items[offset:offset + 24]:
             badge = it.kind if not it.is_preset else f"{it.kind} preset"
             if it.broken:
                 badge = "unsupported" if it.broken.startswith("3D") else "missing base"
@@ -304,10 +336,15 @@ class Window(Adw.ApplicationWindow):
             fc = Gtk.FlowBoxChild(child=card)
             fc.item = it
             self.flow.append(fc)
-        self._update_hidden()
-        self._check_setup()
-        if toast:
-            self.toasts.add_toast(Adw.Toast(title=f"{len(self.items)} wallpapers"))
+        offset += 24
+        if offset < len(items):
+            GLib.idle_add(self._append_library_cards, request, items, active, offset, toast)
+        else:
+            self._update_hidden()
+            self._check_setup()
+            if toast:
+                self.toasts.add_toast(Adw.Toast(title=f"{len(items)} wallpapers"))
+        return False
 
     def _active_id(self, output):
         return self.cfg.data["outputs"].get(output, {}).get("id") if engine.running(output) else None
@@ -364,11 +401,11 @@ class Window(Adw.ApplicationWindow):
             grp.add(vol)
         box.append(grp)
         btns = Gtk.Box(spacing=8, homogeneous=True)
-        ap = Gtk.Button(label="Apply")
+        ap = Gtk.Button(label="Apply", sensitive=bool(outs))
         ap.add_css_class("suggested-action")
         ap.add_css_class("pill")
         ap.connect("clicked", lambda _b: self.apply([self.out_dd.get_selected_item().get_string()]))
-        al = Gtk.Button(label="Apply to all")
+        al = Gtk.Button(label="Apply to all", sensitive=bool(outs))
         al.add_css_class("pill")
         al.connect("clicked", lambda _b: self.apply([o["name"] for o in outs]))
         btns.append(ap)
@@ -415,16 +452,20 @@ class Window(Adw.ApplicationWindow):
         self.dirty = True
         self.cfg.set_value(self.sel.id, key, value)
         # live re-apply (debounced) if this wallpaper is running somewhere
-        if getattr(self, "_deb", None):
-            GLib.source_remove(self._deb)
-        self._deb = GLib.timeout_add(900, self._live_apply)
+        self._queue_live_apply(self.sel)
 
-    def _live_apply(self):
-        self._deb = None
+    def _queue_live_apply(self, it):
+        previous = self._live_sources.pop(it.id, None)
+        if previous is not None:
+            GLib.source_remove(previous)
+        self._live_sources[it.id] = GLib.timeout_add(900, self._live_apply, it)
+
+    def _live_apply(self, it):
+        self._live_sources.pop(it.id, None)
         self.cfg.save()
-        outs = [o for o, v in self.cfg.data["outputs"].items() if v.get("id") == self.sel.id and engine.running(o)]
+        outs = [o for o, v in self.cfg.data["outputs"].items() if v.get("id") == it.id and engine.running(o)]
         if outs:
-            self.apply(outs, quiet=True)
+            self.apply(outs, quiet=True, it=it)
         return False
 
     def _on_volume(self, value: int):
@@ -432,9 +473,7 @@ class Window(Adw.ApplicationWindow):
             self.cfg.data["volumes"].pop(self.sel.id, None)
         else:
             self.cfg.data["volumes"][self.sel.id] = value
-        if getattr(self, "_deb", None):
-            GLib.source_remove(self._deb)
-        self._deb = GLib.timeout_add(900, self._live_apply)
+        self._queue_live_apply(self.sel)
 
     def _run_doctor(self):
         """Run the setup checks off the UI thread and show what they found."""
@@ -584,16 +623,13 @@ class Window(Adw.ApplicationWindow):
                 if sync and outputs:
                     theme.sync(self.cfg, it, outputs[0] if len(outputs) == 1 else None)
                 if self.cfg.data["engine"].get("preload_next", True) and not quiet:
-                    nxt = self._next_rotated(skip={it.id})
-                    if nxt:
-                        for o in outputs:
-                            engine.preload(self.cfg, nxt, o)
+                    GLib.idle_add(self._prepare_preloads)
             except Exception as e:
                 err = str(e)
-            GLib.idle_add(self._applied, it, outputs, quiet, err)
+            GLib.idle_add(self._on_apply_finished, it, outputs, quiet, err)
         threading.Thread(target=work, daemon=True).start()
 
-    def _applied(self, it, outputs, quiet, err=""):
+    def _on_apply_finished(self, it, outputs, quiet, err=""):
         if err:
             self.toasts.add_toast(Adw.Toast(title=err[:100]))
             return False
@@ -721,52 +757,54 @@ class Window(Adw.ApplicationWindow):
             web_missing=bool(engine.web_missing()),
         )
 
-    def _next_rotated(self, skip=()):
-        """The wallpaper a timer tick should switch to, avoiding what is already showing."""
-        cur = {v.get("id") for v in self.cfg.data["outputs"].values() if v.get("id")}
-        return rotation.next_item(self._rotate_pool(), cur | set(skip),
-                                  shuffle=bool(self.cfg.data.get("rotate_shuffle", True)))
+    def _rotation_plan(self, pool, outputs):
+        current = {name: value.get("id") for name, value in self.cfg.data["outputs"].items() if value.get("id")}
+        return rotation.plan(pool, current, outputs, previous=self._next_plan,
+                             per_output=bool(self.cfg.data.get("rotate_per_output", True)),
+                             shuffle=bool(self.cfg.data.get("rotate_shuffle", True)))
+
+    def _prepare_preloads(self):
+        if not self.cfg.data["engine"].get("preload_next", True):
+            return False
+        outputs = [o["name"] for o in self._mons if self.cfg.data["outputs"].get(o["name"], {}).get("id")
+                   and o["name"] not in self._stopped]
+        plan = self._rotation_plan(self._rotate_pool(), outputs)
+        self._next_plan = {output: item.id for output, item in plan.items()}
+        self._preload_generation += 1
+        generation = self._preload_generation
+
+        def work():
+            for output, item in plan.items():
+                if generation != self._preload_generation or not self.cfg.data["engine"].get("preload_next", True):
+                    break
+                try:
+                    engine.preload(self.cfg, item, output)
+                except Exception as error:
+                    print(f"wallforge: preload {output}: {error}", file=sys.stderr)
+        threading.Thread(target=work, daemon=True).start()
+        return False
 
     def _rotate_step(self):
-        """Switch the screens to new wallpapers, one pick per screen unless that is turned off."""
+        """Consume the same per-output choices used by preloading, revalidating eligibility."""
         pool = self._rotate_pool()
-        if not pool:
-            return
         names = [o["name"] for o in (self._mons or monitors.outputs())]
-        outs = [o for o in names if self.cfg.data["outputs"].get(o, {}).get("id") and o not in self._stopped]
-        if not outs:
+        outputs = [name for name in names if self.cfg.data["outputs"].get(name, {}).get("id") and name not in self._stopped]
+        plan = self._rotation_plan(pool, outputs)
+        if not plan:
             return
-        shuffle = bool(self.cfg.data.get("rotate_shuffle", True))
+        self._next_plan = {}
+        self._preload_generation += 1
+        first = next(iter(plan.values()))
         if not self.cfg.data.get("rotate_per_output", True):
-            it = rotation.next_item(pool, (), shuffle=shuffle)
-            if it:
-                self.sel = it
-                try:
-                    self.select(it)
-                except Exception:
-                    pass
-                self.apply(outs, it=it)
-            return
-        showing = {self.cfg.data["outputs"].get(o, {}).get("id") for o in names}
-        used: set[str] = set()
-        first = None
-        for out in outs:
-            cur = self.cfg.data["outputs"].get(out, {}).get("id")
-            avoid = (showing - {cur}) | used
-            cand = [i for i in pool if i.id not in avoid] or [i for i in pool if i.id != cur] or pool
-            it = rotation.next_item(cand, {cur} if cur else (), shuffle=shuffle)
-            if not it:
-                continue
-            used.add(it.id)
-            self.apply([out], it=it, sync=(first is None))
-            if first is None:
-                first = it
-        if first is not None:
-            self.sel = first
-            try:
-                self.select(first)
-            except Exception:
-                pass
+            self.apply(list(plan), it=first)
+        else:
+            for index, (output, item) in enumerate(plan.items()):
+                self.apply([output], it=item, sync=(index == 0))
+        self.sel = first
+        try:
+            self.select(first)
+        except Exception:
+            pass
 
     def _maybe_rotate(self):
         """Settings timer: change every wallpaper once the configured interval has passed."""
@@ -813,6 +851,12 @@ class Window(Adw.ApplicationWindow):
         self.add_controller(ctl)
 
     def _on_close(self, *_):
+        self._library_generation += 1
+        self._web_generation += 1
+        self._preload_generation += 1
+        for source in self._live_sources.values():
+            GLib.source_remove(source)
+        self._live_sources.clear()
         self.cfg.data["window"] = {"w": self.get_width(), "h": self.get_height()}
         self.cfg.save()
         return False
@@ -858,7 +902,7 @@ class Window(Adw.ApplicationWindow):
 
     def _remember(self, output: str, item_id: str):
         """Track what we started on an output so the watchdog can restart it."""
-        self._applied[output] = item_id
+        self._applied_ids[output] = item_id
         self._stopped.discard(output)
         self._restarts.pop(output, None)
         self._crashed.discard(output)
@@ -866,7 +910,7 @@ class Window(Adw.ApplicationWindow):
 
     def _forget(self, output: str):
         """Explicit stop: no restart for this output."""
-        self._applied.pop(output, None)
+        self._applied_ids.pop(output, None)
         self._stopped.add(output)
         self._restarts.pop(output, None)
         self._crashed.discard(output)
@@ -887,18 +931,18 @@ class Window(Adw.ApplicationWindow):
         if engine.pause_for_battery(self.cfg):
             if not self._battery_paused:
                 self._battery_paused = True
-                for o in list(self._applied):
+                for o in list(self._applied_ids):
                     try:
                         engine.stop(o)
                     except Exception:
                         pass
             return
         self._battery_paused = False
-        if not self._applied:
+        if not self._applied_ids:
             return
         by_id = {i.id: i for i in self.items}
         now = time.time()
-        for output, iid in list(self._applied.items()):
+        for output, iid in list(self._applied_ids.items()):
             if engine.running(output):
                 self._crashed.discard(output)
                 continue
@@ -1023,15 +1067,17 @@ class Window(Adw.ApplicationWindow):
         if page < 1:
             return
         self.web_page = page
+        self._web_generation += 1
+        request = self._web_generation
         if self._commons:
-            return self._commons_search(page)
+            return self._commons_search(page, request)
         sort = ["trend", "mostrecent", "totaluniquesubscribers"][self.w_sort.get_selected()]
         t = self.w_type.get_selected_item().get_string()
         tags = [] if t == "Any type" else [t]
         q = self.w_search.get_text().strip()
         wid = workshop.parse_item_id(q)
         if wid:
-            self._open_link(wid)
+            self._open_link(wid, request)
             return
         exclude = []
         if not self.cfg.data["show_anime"]:
@@ -1045,12 +1091,12 @@ class Window(Adw.ApplicationWindow):
         def work():
             try:
                 res = workshop.browse(q, sort, page, tags, exclude=exclude)
-                GLib.idle_add(self._show_web, res)
+                GLib.idle_add(self._deliver_web, request, self._show_web, res)
             except Exception as e:
-                GLib.idle_add(self._web_error, str(e))
+                GLib.idle_add(self._deliver_web, request, self._web_error, str(e))
         threading.Thread(target=work, daemon=True).start()
 
-    def _commons_search(self, page: int):
+    def _commons_search(self, page: int, request: int):
         q = self.w_search.get_text().strip()
         topic = self.w_topic.get_selected_item().get_string()
         self.w_spin.start()
@@ -1058,10 +1104,15 @@ class Window(Adw.ApplicationWindow):
         def work():
             try:
                 res = commons.browse(q, topic, page)
-                GLib.idle_add(self._show_commons, res)
+                GLib.idle_add(self._deliver_web, request, self._show_commons, res)
             except Exception as e:
-                GLib.idle_add(self._web_error, str(e), "Wikimedia Commons")
+                GLib.idle_add(self._deliver_web, request, self._web_error, str(e), "Wikimedia Commons")
         threading.Thread(target=work, daemon=True).start()
+
+    def _deliver_web(self, request, callback, *args):
+        if request != self._web_generation:
+            return False
+        return callback(*args)
 
     def _clear_web(self):
         child = self.w_flow.get_first_child()
@@ -1183,10 +1234,11 @@ class Window(Adw.ApplicationWindow):
         dlg.set_child(tv)
         dlg.present(self)
 
-    def _open_link(self, wid: str):
+    def _open_link(self, wid: str, request: int):
         """A pasted Workshop link or id: show that wallpaper (in the library when it is already installed)."""
         have = next((i for i in self.items if i.workshop_id == wid), None)
         if have:
+            self.w_spin.stop()
             self.w_search.set_text("")
             self.stack.set_visible_child_name("library")
             self.select(have)
@@ -1198,12 +1250,12 @@ class Window(Adw.ApplicationWindow):
             try:
                 r = workshop.lookup(wid)
             except Exception as e:
-                GLib.idle_add(self._web_error, str(e))
+                GLib.idle_add(self._deliver_web, request, self._web_error, str(e))
                 return
             if r:
-                GLib.idle_add(self._show_web, {"total": 1, "pages": 1, "items": [r]})
+                GLib.idle_add(self._deliver_web, request, self._show_web, {"total": 1, "pages": 1, "items": [r]})
             else:
-                GLib.idle_add(self._link_missing)
+                GLib.idle_add(self._deliver_web, request, self._link_missing)
         threading.Thread(target=work, daemon=True).start()
 
     def _link_missing(self):
@@ -1787,7 +1839,7 @@ class Window(Adw.ApplicationWindow):
     def _restart_applied(self):
         self._restart_src = 0
         by_id = {i.id: i for i in self.items}
-        for out, iid in list(self._applied.items()):
+        for out, iid in list(self._applied_ids.items()):
             it = by_id.get(iid)
             if not it:
                 continue

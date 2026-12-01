@@ -42,3 +42,32 @@ def next_item(pool, current_ids=(), *, shuffle=True, rng=random):
         if item.id not in cur:
             return item
     return pool[(start + 1) % len(pool)]
+
+
+def plan(pool, current: dict[str, str], outputs, *, previous=None, per_output=True, shuffle=True, rng=random):
+    """Choose one reusable next-item plan, shared by preloading and rotation.
+
+    Prior choices survive only while they remain eligible under the current pool, assignments and policy.
+    Renderer settings and first-frame readiness are validated separately at promotion.
+    """
+    previous = previous or {}
+    outputs = list(outputs)
+    showing = set(current.values())
+    if not per_output:
+        usable = [item for item in pool if item.id not in showing] or pool
+        planned = next((item for output in outputs for item in usable if item.id == previous.get(output)), None)
+        item = planned or next_item(pool, showing, shuffle=shuffle, rng=rng)
+        return {output: item for output in outputs} if item else {}
+    result, used = {}, set()
+    for output in outputs:
+        cur = current.get(output)
+        avoid = (showing - {cur}) | used
+        candidates = [item for item in pool if item.id not in avoid] or [item for item in pool if item.id != cur] or pool
+        eligible = [item for item in candidates if item.id != cur] or candidates
+        item = next((item for item in eligible if item.id == previous.get(output)), None)
+        if item is None:
+            item = next_item(candidates, {cur}, shuffle=shuffle, rng=rng)
+        if item is not None:
+            result[output] = item
+            used.add(item.id)
+    return result

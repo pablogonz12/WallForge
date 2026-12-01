@@ -2,18 +2,60 @@
 player for web wallpapers, linux-wallpaperengine as a fallback when it is installed."""
 from __future__ import annotations
 
+import fcntl
+import functools
 import json
 import os
 import signal
 import subprocess
 import sys
+import threading
 import time
 import uuid
+from contextlib import contextmanager
 from pathlib import Path
 
 from . import library, paths, texpatch, webplayer
 
 STATE = Path(os.environ.get("XDG_RUNTIME_DIR", "/tmp")) / "wallforge"
+
+READY_TIMEOUT = 15.0
+
+_LOCKS: dict[str, threading.RLock] = {}
+_LOCKS_GUARD = threading.Lock()
+_HELD = threading.local()
+
+
+@contextmanager
+def _output_lock(output: str):
+    """Serialize UI workers and separate daemon/CLI processes, including nested stop/promote calls."""
+    with _LOCKS_GUARD:
+        lock = _LOCKS.setdefault(output, threading.RLock())
+    with lock:
+        held = getattr(_HELD, "outputs", set())
+        if output in held:
+            yield
+            return
+        STATE.mkdir(parents=True, exist_ok=True)
+        with (STATE / f"{output}.lock").open("a") as handle:
+            fcntl.flock(handle, fcntl.LOCK_EX)
+            _HELD.outputs = held | {output}
+            try:
+                yield
+            finally:
+                _HELD.outputs = held
+                fcntl.flock(handle, fcntl.LOCK_UN)
+
+
+def _serialized(output_index):
+    def decorate(fn):
+        @functools.wraps(fn)
+        def locked(*args, **kwargs):
+            output = kwargs["output"] if "output" in kwargs else args[output_index]
+            with _output_lock(output):
+                return fn(*args, **kwargs)
+        return locked
+    return decorate
 
 
 def _fmt(spec: dict, val) -> str:
@@ -312,7 +354,7 @@ def spare(output: str) -> dict | None:
     """The preloaded-but-hidden renderer for this output: {"id", "pid"}, if it is still alive."""
     try:
         d = json.loads(_spare_file(output).read_text())
-        return d if Path(f"/proc/{int(d['pid'])}").exists() else None
+        return d if _pid_alive(int(d["pid"])) else None
     except Exception:
         return None
 
@@ -337,6 +379,37 @@ def find_pids(output: str) -> list[int]:
     return res
 
 
+def _native_revision(args: list[str]) -> dict:
+    """A spare belongs to the exact launch settings and renderer binary, not just the item id."""
+    try:
+        st = Path(args[0]).stat()
+        binary = [st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns]
+    except OSError:
+        binary = None
+    return {"args": list(args), "binary": binary}
+
+
+def _pid_alive(pid: int) -> bool:
+    try:
+        state = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[0]
+        return state not in {"Z", "X"}
+    except (OSError, IndexError):
+        return False
+
+
+def _wait_ready(output: str, ready: Path, alive) -> bool:
+    deadline = time.monotonic() + READY_TIMEOUT
+    while alive():
+        if ready.exists():
+            return True
+        if time.monotonic() >= deadline:
+            break
+        _busy_file(output).touch()  # keep the supervisor out while a large scene is still loading
+        time.sleep(0.02)
+    return False
+
+
+@_serialized(2)
 def preload(cfg, item: library.Item, output: str) -> bool:
     """Load the wallpaper that will probably be next, on the layer below, so switching to it is one frame.
 
@@ -350,12 +423,13 @@ def preload(cfg, item: library.Item, output: str) -> bool:
         return False  # window mode (GNOME) has no layers
     if item.kind == "web" or not use_native(cfg, item):
         return False
+    args = build_native_args(cfg, item, output)
+    revision = _native_revision(args)
     cur = spare(output)
-    if cur and cur.get("id") == item.id:
+    if cur and cur.get("id") == item.id and cur.get("revision") == revision:
         return True
     stop_spare(output)
     ready = _new_ready(output)
-    args = build_native_args(cfg, item, output)
     args += ["--hidden", "--ready-file", str(ready)]
     STATE.mkdir(parents=True, exist_ok=True)
     log = open(STATE / f"{output}.spare.log", "w")
@@ -364,21 +438,30 @@ def preload(cfg, item: library.Item, output: str) -> bool:
                              stderr=subprocess.STDOUT, start_new_session=True)
     except Exception:
         return False
-    _spare_file(output).write_text(json.dumps({"id": item.id, "pid": p.pid, "ready": str(ready)}))
+    finally:
+        log.close()
+    try:
+        metadata = _spare_file(output).with_suffix(f".spare.{uuid.uuid4().hex}.tmp")
+        try:
+            metadata.write_text(json.dumps({"id": item.id, "pid": p.pid, "ready": str(ready), "revision": revision}))
+            os.replace(metadata, _spare_file(output))
+        finally:
+            metadata.unlink(missing_ok=True)
+    except BaseException:
+        p.kill()
+        p.wait()
+        _drop_ready(output, ready)
+        raise
     return True
 
 
 def stop_spare_all():
-    """Drop every preloaded wallpaper (the setting was turned off, or we are quitting)."""
+    """Drop every preloaded wallpaper under the same output locks used by launchers."""
     for f in STATE.glob("*.spare"):
-        try:
-            os.kill(int(json.loads(f.read_text())["pid"]), signal.SIGTERM)
-        except Exception:
-            pass
-        _spare_ready(f, f.name[: -len(".spare")])
-        f.unlink(missing_ok=True)
+        stop_spare(f.name[: -len(".spare")])
 
 
+@_serialized(0)
 def stop_spare(output: str):
     sp = spare(output)
     if sp:
@@ -388,22 +471,40 @@ def stop_spare(output: str):
     _spare_file(output).unlink(missing_ok=True)
 
 
-def promote(cfg, item: library.Item, output: str) -> bool:
-    """If the wanted wallpaper is already preloaded, retire the current renderer and make the spare the current one."""
+@_serialized(2)
+def promote(cfg, item: library.Item, output: str, overrides: dict | None = None) -> bool:
+    """Retire the current renderer only after a settings-matched spare presents its first frame."""
     sp = spare(output)
     if not sp or sp.get("id") != item.id:
         return False
+    args = build_native_args(cfg, item, output, overrides)
+    if sp.get("revision") != _native_revision(args):
+        stop_spare(output)
+        return False
+    ready = Path(sp.get("ready") or "")
+    if ready.parent != STATE or not ready.name.startswith(f"{output}.ready."):
+        stop_spare(output)
+        return False
     pids = find_pids(output)
-    try: os.kill(int(sp["pid"]), signal.SIGUSR1)  # start presenting (it maps above the old one, same layer)
-    except ProcessLookupError: return False
-    for pid in pids:
-        try: os.kill(pid, signal.SIGTERM)
-        except ProcessLookupError: pass
-    _pidfile(output).write_text(str(sp["pid"]))
-    if sp.get("ready"):
-        _point_ready(output, Path(sp["ready"]))
-        _marker(output).write_text("native")
+    pid = int(sp["pid"])
+    try:
+        # A leftover file cannot acknowledge this promotion. Hidden renderers write only after presentation.
+        ready.unlink(missing_ok=True)
+        os.kill(pid, signal.SIGUSR1)
+        if not _wait_ready(output, ready, lambda: _pid_alive(pid)):
+            raise RuntimeError(f"{output}: preloaded renderer did not present a frame; kept the previous wallpaper")
+        _point_ready(output, ready)
+    except BaseException:
+        stop_spare(output)
+        raise
+    _pidfile(output).write_text(str(pid))
+    _marker(output).write_text("native")
+    _layer_file(output).write_text(args[args.index("--layer") + 1] if "--layer" in args else "bottom")
+    clear_stopped(output)
     _spare_file(output).unlink(missing_ok=True)
+    for old in pids:
+        try: os.kill(old, signal.SIGTERM)
+        except ProcessLookupError: pass
     return True
 
 
@@ -466,6 +567,7 @@ def running(output: str) -> int | None:
     return pids[0] if pids else None
 
 
+@_serialized(0)
 def stop(output: str, wait: float = 3.0):
     STATE.mkdir(parents=True, exist_ok=True)
     _busy_file(output).touch()  # outlives the call by a few seconds, so a restart-after-stop is not mistaken for a crash
@@ -496,6 +598,7 @@ def busy(output: str, grace: float = 3.0) -> bool:
         return False
 
 
+@_serialized(2)
 def start(cfg, item: library.Item, output: str, overrides: dict | None = None, legacy: bool = False) -> int:
     STATE.mkdir(parents=True, exist_ok=True)
     _busy_file(output).touch()
@@ -509,8 +612,9 @@ def _start(cfg, item: library.Item, output: str, overrides: dict | None = None, 
     # Switching should look like a cut, not a black frame. Instead of killing the running wallpaper first, start the
     # new one, wait for its first presented frame (the renderer touches --ready-file), and only then retire the old
     # process. Web wallpapers are the exception: two WebKit layers on one output fight, so they stop first.
-    if not legacy and promote(cfg, item, output):
+    if not legacy and promote(cfg, item, output, overrides):
         return int(_pidfile(output).read_text())
+    stop_spare(output)  # an unmatched or obsolete plan must not leave a hidden renderer behind
     prev = [] if legacy else [p for p in find_pids(output) if Path(f"/proc/{p}").exists()]
     web_item = use_web(item) and not legacy
     if not prev or web_item:
@@ -545,13 +649,15 @@ def _start(cfg, item: library.Item, output: str, overrides: dict | None = None, 
     finally:
         log.close()
     if prev and native:
-        end = time.monotonic() + 2.0
-        while time.monotonic() < end and not launch_ready.exists() and p.poll() is None:
-            time.sleep(0.02)
-        if not launch_ready.exists() and p.poll() is not None:
+        try:
+            if not _wait_ready(output, launch_ready, lambda: p.poll() is None):
+                raise RuntimeError(f"{output}: renderer did not present a frame; kept the previous wallpaper")
+        except BaseException:
+            if p.poll() is None:
+                p.kill()
             p.wait()
             launch_ready.unlink(missing_ok=True)
-            raise RuntimeError(f"{output}: renderer exited before presenting a frame")
+            raise
     if native:
         try:  # before the old renderer is retired, so a failure here leaves it showing
             _point_ready(output, launch_ready)

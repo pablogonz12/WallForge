@@ -55,7 +55,7 @@ class Item:
         """Effective wallpaper kind for UI filtering."""
         if self.is_preset:
             base = _load_json(self.run_dir / "project.json")
-            return (base.get("type") or "unknown").lower() if base else "unknown"
+            return (_text(base.get("type")) or "unknown").lower() if isinstance(base, dict) else "unknown"
         return self.type
 
     @property
@@ -236,7 +236,11 @@ def _check_scene(item: Item):
     sc = _scene_json(item.run_dir)
     if not isinstance(sc, dict):
         return
-    proj = (sc.get("general") or {}).get("orthogonalprojection")
+    general = sc.get("general")
+    if not isinstance(general, dict):
+        item.broken = "Invalid scene: general must be an object"
+        return
+    proj = general.get("orthogonalprojection")
     if not isinstance(proj, dict) or not sc.get("camera"):
         item.broken = "3D scene: not supported by the Linux engine"
         return
