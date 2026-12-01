@@ -202,10 +202,10 @@ pub fn run(args: Args) {
     // Explicit opt-in only. The GUI/daemon never request this until audio
     // semantics, resource limits, and device lifecycle are fully accepted.
     let scene_audio_enabled = args.scene_audio;
-    let has_sound = !args.silent && args.volume != 0 && crate::scene_sound::prepare(&scn).is_some();
-    if has_sound && !scene_audio_enabled {
-        eprintln!("wallforge-render: note: scene audio disabled until helper supervision is integrated");
-    }
+    // Do not inspect untrusted sound paths or produce per-sound logs when
+    // experimental scene sound has not explicitly been requested.
+    let has_sound = scene_audio_enabled && !args.silent && args.volume != 0
+        && crate::scene_sound::prepare(&scn).is_some();
     let mut audio: Option<crate::sound_worker::AudioWorker> = None;
     let mut audio_started = false;
     let mut engine = Engine::new(vfs, scn, internal((bw, bh)), args.scaling).unwrap_or_else(|e| fatal(&e));

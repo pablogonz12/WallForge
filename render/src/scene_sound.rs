@@ -5,7 +5,7 @@
 use std::sync::Arc;
 use std::io::{Read, Write};
 use ffmpeg_next as ff;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::thread::JoinHandle;
 
 const MAX_VOICES: usize = 32;
@@ -13,6 +13,14 @@ const MAX_COMPRESSED: usize = 16 * 1024 * 1024;
 const MAX_SAMPLES: usize = 60 * 48000 * 2;
 const TOTAL_COMPRESSED: usize = 32 * 1024 * 1024;
 const TOTAL_PCM_SAMPLES: usize = 32 * 1024 * 1024 / 2;
+
+// Lifecycle status is reported separately from control acknowledgements.
+// In particular, an echo of 'r' does not mean the audio server is connected.
+const AUDIO_LOADING: u8 = 0;
+const AUDIO_PREPARED: u8 = 1;
+const AUDIO_STREAMING: u8 = 2;
+const AUDIO_FINISHED: u8 = 3;
+const AUDIO_FAILED: u8 = 4;
 
 pub struct SoundPlan(Vec<(String, f32, Mode)>);
 
@@ -44,6 +52,7 @@ extern "C" {
     fn pa_simple_new(server: *const libc::c_char, name: *const libc::c_char, dir: libc::c_int, dev: *const libc::c_char, stream: *const libc::c_char, ss: *const SampleSpec, map: *const libc::c_void, attr: *const BufferAttr, err: *mut libc::c_int) -> *mut libc::c_void;
     fn pa_simple_write(s: *mut libc::c_void, data: *const libc::c_void, bytes: usize, err: *mut libc::c_int) -> libc::c_int;
     fn pa_simple_flush(s: *mut libc::c_void, err: *mut libc::c_int) -> libc::c_int;
+    fn pa_simple_drain(s: *mut libc::c_void, err: *mut libc::c_int) -> libc::c_int;
     fn pa_simple_free(s: *mut libc::c_void);
 }
 struct Pulse(*mut libc::c_void);
@@ -69,15 +78,29 @@ impl PcmSink for Pulse {
         let mut e = 0;
         if unsafe { pa_simple_flush(self.0, &mut e) } < 0 { Err(format!("audio flush error {e}")) } else { Ok(()) }
     }
+    fn drain(&mut self) -> Result<(), String> {
+        let mut e = 0;
+        if unsafe { pa_simple_drain(self.0, &mut e) } < 0 { Err(format!("audio drain error {e}")) } else { Ok(()) }
+    }
 }
 
 type PauseReply = std::sync::mpsc::SyncSender<Result<(), String>>;
-pub struct Player { paused: Arc<AtomicBool>, stop: Arc<AtomicBool>, pauses: std::sync::mpsc::SyncSender<PauseReply>, thread: Option<JoinHandle<()>> }
+pub struct Player {
+    paused: Arc<AtomicBool>,
+    stop: Arc<AtomicBool>,
+    pauses: std::sync::mpsc::SyncSender<PauseReply>,
+    startup: Arc<AtomicU8>,
+    blocks: Arc<AtomicU64>,
+    thread: Option<JoinHandle<()>>,
+}
 impl Player {
     pub fn start(plan: SoundPlan, vfs: crate::pkg::Vfs, volume: u32, initially_paused: bool) -> Option<Self> {
         let paused = Arc::new(AtomicBool::new(initially_paused));
         let stop = Arc::new(AtomicBool::new(false));
+        let startup = Arc::new(AtomicU8::new(AUDIO_LOADING));
+        let blocks = Arc::new(AtomicU64::new(0));
         let (p, s) = (paused.clone(), stop.clone());
+        let (ready_state, activity) = (startup.clone(), blocks.clone());
         let (pauses, requests) = std::sync::mpsc::sync_channel::<PauseReply>(1);
         let thread = std::thread::Builder::new().name("scene-audio".into()).spawn(move || {
             let mut mixer = Mixer::new();
@@ -95,7 +118,12 @@ impl Player {
                 });
                 if let Some(pcm) = decoded { mixer.add(pcm.clone(), gain, mode); }
             }
-            if mixer.voices.is_empty() || s.load(Ordering::SeqCst) { return; }
+            if s.load(Ordering::SeqCst) { return; }
+            if mixer.voices.is_empty() {
+                ready_state.store(AUDIO_FAILED, Ordering::SeqCst);
+                return;
+            }
+            ready_state.store(AUDIO_PREPARED, Ordering::SeqCst);
             while p.load(Ordering::SeqCst) && !s.load(Ordering::SeqCst) {
                 // No Pulse stream exists yet, so there is nothing to flush.
                 while let Ok(reply) = requests.try_recv() { let _ = reply.send(Ok(())); }
@@ -104,6 +132,7 @@ impl Player {
             if s.load(Ordering::SeqCst) { return; }
             let mut run = || -> Result<(), String> {
                 let mut sink = Pulse::open()?;
+                ready_state.store(AUDIO_STREAMING, Ordering::SeqCst);
                 let gain = (volume.min(100) as f32 / 100.0).powi(2);
                 let start = std::time::Instant::now();
                 while !s.load(Ordering::SeqCst) {
@@ -111,15 +140,29 @@ impl Player {
                     let is_paused = p.load(Ordering::SeqCst);
                     mixer.set_paused(is_paused, start.elapsed().as_millis() as u64, &mut sink)?;
                     if is_paused { std::thread::park_timeout(std::time::Duration::from_secs(2)); continue; }
-                    if mixer.voices.is_empty() { break; }
+                    if mixer.voices.is_empty() {
+                        // Natural completion of the last one-shot sound: writing
+                        // samples is not the same as the audio device playing
+                        // them. Drain the queue; pause/quit paths never drain.
+                        sink.drain()?;
+                        ready_state.store(AUDIO_FINISHED, Ordering::SeqCst);
+                        break;
+                    }
                     mixer.render(4800, gain, &mut sink)?;
+                    activity.fetch_add(1, Ordering::SeqCst);
                 }
                 Ok(())
             };
-            if let Err(e) = run() { eprintln!("wallforge-render: note: scene audio disabled: {e}"); }
+            if let Err(e) = run() {
+                ready_state.store(AUDIO_FAILED, Ordering::SeqCst);
+                eprintln!("wallforge-render: note: scene audio disabled: {e}");
+            }
         }).ok()?;
-        Some(Self { paused, stop, pauses, thread: Some(thread) })
+        Some(Self { paused, stop, pauses, startup, blocks, thread: Some(thread) })
     }
+    fn startup_status(&self) -> u8 { self.startup.load(Ordering::SeqCst) }
+    fn blocks_written(&self) -> u64 { self.blocks.load(Ordering::SeqCst) }
+
     pub fn set_paused(&self, value: bool) {
         self.paused.store(value, Ordering::SeqCst);
         if let Some(t) = &self.thread { t.thread().unpark(); }
@@ -163,8 +206,48 @@ pub(crate) fn helper_main(args: &crate::Args) {
         Err(e) => { eprintln!("wallforge-render: note: scene audio helper load failed: {e}"); return; }
     };
     let mut player = prepare(&scene).and_then(|plan| Player::start(plan, vfs, args.volume, true));
+    if player.is_none() {
+        let _ = control.write_all(b"e");
+        return;
+    }
+    // Timed reads keep command handling interruptible while a different thread
+    // decodes media or opens the audio server. Lifecycle bytes are unsolicited
+    // status notifications; they never stand in for a command ACK.
+    let _ = control.set_read_timeout(Some(std::time::Duration::from_millis(20)));
+    let mut sent_prepared = false;
+    let mut sent_streaming = false;
+    let mut reported_blocks = 0u64;
+    let mut last_progress = std::time::Instant::now();
     let mut command = [0u8; 1];
-    while control.read_exact(&mut command).is_ok() {
+    loop {
+        let status = player.as_ref().map_or(AUDIO_FAILED, Player::startup_status);
+        if (AUDIO_PREPARED..=AUDIO_FINISHED).contains(&status) && !sent_prepared {
+            if control.write_all(b"i").is_err() { break; }
+            sent_prepared = true;
+        }
+        if (AUDIO_STREAMING..=AUDIO_FINISHED).contains(&status) && !sent_streaming {
+            if control.write_all(b"s").is_err() { break; }
+            sent_streaming = true;
+        }
+        if status == AUDIO_FAILED {
+            let _ = control.write_all(b"e");
+            break;
+        }
+        if status == AUDIO_FINISHED {
+            if control.write_all(b"d").is_err() { break; }
+            return;
+        }
+        let written = player.as_ref().map_or(0, Player::blocks_written);
+        if written > reported_blocks && last_progress.elapsed() >= std::time::Duration::from_millis(350) {
+            if control.write_all(b"t").is_err() { break; }
+            reported_blocks = written;
+            last_progress = std::time::Instant::now();
+        }
+        match control.read_exact(&mut command) {
+            Ok(()) => {},
+            Err(e) if matches!(e.kind(), std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock) => continue,
+            Err(_) => break,
+        }
         match command[0] {
             b'p' | b'h' => {
                 if let Err(e) = pause_player(player.as_ref()) {
@@ -175,7 +258,8 @@ pub(crate) fn helper_main(args: &crate::Args) {
             },
             b'r' => if let Some(player) = &player { player.set_paused(false); },
             b'q' => {
-                // This may stall; a supervising parent must enforce a deadline.
+                // The supervisor enforces a deadline even if Pulse drain or
+                // decode stalls while dropping the isolated helper player.
                 drop(player.take());
                 let _ = control.write_all(b"q");
                 return;
@@ -212,7 +296,15 @@ fn decode_limited(bytes: &[u8], limit: usize, stop: &AtomicBool) -> Result<Arc<[
     use std::os::fd::AsRawFd;
     let file = anonymous_audio(bytes)?;
     let path = std::path::PathBuf::from(format!("/proc/self/fd/{}", file.as_raw_fd()));
-    let mut input = ff::format::input(&path).map_err(|e| e.to_string())?;
+    // FFmpeg demuxers can recursively open URLs from a local playlist.
+    // The bytes come from a Workshop package, so do not allow network,
+    // pipes, nested resources or playlist demuxers. Real scene-library
+    // sound assets use MP3 and Ogg; include ordinary stand-alone audio
+    // containers without admitting HLS/DASH/concat.
+    let mut options = ff::Dictionary::new();
+    options.set("protocol_whitelist", "file");
+    options.set("format_whitelist", "mp3,ogg,wav,flac,aac,aiff,asf,matroska,mov");
+    let mut input = ff::format::input_with_dictionary(&path, options).map_err(|e| e.to_string())?;
     let stream = input.streams().best(ff::media::Type::Audio).ok_or("no audio stream")?;
     let idx = stream.index();
     let mut decoder = ff::codec::context::Context::from_parameters(stream.parameters()).map_err(|e| e.to_string())?.decoder().audio().map_err(|e| e.to_string())?;
@@ -283,6 +375,7 @@ trait PcmSink {
     type Error;
     fn write(&mut self, samples: &[i16]) -> Result<(), Self::Error>;
     fn flush(&mut self) -> Result<(), Self::Error>;
+    fn drain(&mut self) -> Result<(), Self::Error> { Ok(()) }
 }
 
 fn service_pauses<S: PcmSink<Error = String>>(
@@ -305,10 +398,15 @@ pub struct Mixer {
     paused: bool,
     paused_at: Option<u64>,
     paused_total: u64,
+    accum: Vec<f32>,
+    output: Vec<i16>,
 }
 
 impl Mixer {
-    fn new() -> Self { Self { voices: Vec::new(), paused: true, paused_at: None, paused_total: 0 } }
+    fn new() -> Self {
+        Self { voices: Vec::new(), paused: true, paused_at: None, paused_total: 0,
+               accum: Vec::new(), output: Vec::new() }
+    }
 
     fn add(&mut self, pcm: Arc<[i16]>, gain: f32, mode: Mode) -> bool {
         if self.voices.len() >= MAX_VOICES || pcm.is_empty() || pcm.len() % 2 != 0 || !gain.is_finite() { return false; }
@@ -337,9 +435,10 @@ impl Mixer {
     fn render<S: PcmSink>(&mut self, frames: usize, master_gain: f32, sink: &mut S) -> Result<(), S::Error> {
         if self.paused { return Ok(()); }
         let gain = if master_gain.is_finite() { master_gain.clamp(0.0, 1.0) } else { 0.0 };
-        let mut accum = vec![0.0f32; frames * 2];
+        self.accum.resize(frames * 2, 0.0);
+        self.accum.fill(0.0);
         for voice in &mut self.voices {
-            for sample in &mut accum {
+            for sample in &mut self.accum {
                 if voice.position == voice.pcm.len() {
                     if voice.mode == Mode::Single { break; }
                     voice.position = 0;
@@ -349,8 +448,9 @@ impl Mixer {
             }
         }
         self.voices.retain(|v| v.mode == Mode::Loop || v.position < v.pcm.len());
-        let output: Vec<i16> = accum.iter().map(|v| v.round().clamp(i16::MIN as f32, i16::MAX as f32) as i16).collect();
-        sink.write(&output)
+        self.output.clear();
+        self.output.extend(self.accum.iter().map(|v| v.round().clamp(i16::MIN as f32, i16::MAX as f32) as i16));
+        sink.write(&self.output)
     }
 }
 

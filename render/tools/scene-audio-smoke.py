@@ -5,7 +5,10 @@ parec, Python 3.11+, the built renderer and a null sink named wf_null.
 The runner should not export the production WAYLAND_DISPLAY.
 """
 import array
+import json
 import math
+import struct
+import wave
 import os
 import select
 import signal
@@ -57,7 +60,7 @@ with tempfile.TemporaryDirectory(prefix="wf-sound-wayland-") as t:
                     xs=array.array("h");xs.frombytes(data[:len(data)//2*2])
                     if xs:
                         rms=math.sqrt(sum(x*x for x in xs)/len(xs))
-                        events.append((time.monotonic(),round(rms,1)))
+                        events.append((time.monotonic(),round(rms,1),len(xs)))
         reader=threading.Thread(target=record,daemon=True)
         reader.start()
         phases=[]
@@ -65,14 +68,16 @@ with tempfile.TemporaryDirectory(prefix="wf-sound-wayland-") as t:
             start=time.monotonic()
             time.sleep(duration)
             end=time.monotonic()
-            rs=[r for t,r in events if start+.5<t<end-.15]
-            phases.append((name,round(max(rs,default=0),1),len(rs)))
+            rs=[r for t,r,_ in events if start+.35<t<end-.1]
+            # Some paused null sinks do not emit zeros; an empty period is
+            # valid for pause, but not for sustained playback or stop/reap.
+            phases.append((name,round(max(rs,default=0),1),len(rs),round(end-start,2)))
             print("STAGE",name,"max_rms",max(rs,default=0),"blocks",len(rs),flush=True)
-        def start_renderer(*args, experimental=True):
+        def start_renderer(*args, experimental=True, bg=None):
             ready=root/"presented"
             ready.unlink(missing_ok=True)
             renderlog=open(logs/"renderer.log","ab")
-            cmd=[BIN,"--output","HEADLESS-1","--bg",str(scene),"--fps","30","--layer","background","--software"]
+            cmd=[BIN,"--output","HEADLESS-1","--bg",str(bg or scene),"--fps","30","--layer","background","--software"]
             if experimental:
                 cmd.append("--experimental-scene-sound")
             cmd.extend(["--ready-file",str(ready),*args])
@@ -93,10 +98,17 @@ with tempfile.TemporaryDirectory(prefix="wf-sound-wayland-") as t:
         stage("resumed",1.5)
         renderer.terminate()
         renderer.wait(timeout=5)
-        stage("stopped",.6)
+        stage("stopped",1.4)
         assert renderer.returncode==0,renderer.returncode
         assert phases[0][1]>1000 and phases[2][1]>1000,phases
         assert phases[1][1]<100 and phases[3][1]<100,phases
+        # Pulse's monitor can produce zero *blocks* when the sink has no
+        # inputs. Verify that this was a real elapsed sampling interval, and
+        # that the disconnected helper left no active Pulse stream.
+        assert phases[3][3] >= 1.25, "stopped observation was too short"
+        inputs = subprocess.run(["pactl", "list", "short", "sink-inputs"],
+                                check=True, capture_output=True, text=True).stdout.strip()
+        assert not inputs, f"audio stream survived renderer teardown: {inputs}"
         print("RENDER_SURFACE_AUDIO_PAUSE_RESUME_PASSED",flush=True)
         # A hidden renderer must remain silent until the first presented frame.
         renderer,ready=start_renderer("--hidden")
@@ -135,9 +147,53 @@ with tempfile.TemporaryDirectory(prefix="wf-sound-wayland-") as t:
         renderer.terminate();renderer.wait(timeout=5)
         assert phases[-1][1]<100,phases
         print("DEFAULT_AUDIO_OFF_PASSED",flush=True)
-        assert not any("scene-audio-helper" in Path(f"/proc/{p}/cmdline").read_bytes().decode(errors="ignore")
-                       for p in os.listdir("/proc") if p.isdigit() and Path(f"/proc/{p}/cmdline").exists()
-                       and p not in (str(os.getpid()),)),"orphan scene audio helper"
+
+        # One-shot sound must not disappear when its last PCM block is only
+        # queued rather than fully played. Natural completion drains Pulse.
+        single=root/"single"
+        (single/"sounds").mkdir(parents=True)
+        (single/"project.json").write_text(json.dumps({"type":"scene","file":"scene.json"}))
+        (single/"scene.json").write_text(json.dumps({
+            "general":{"orthogonalprojection":{"width":640,"height":480}},
+            "objects":[{"id":7,"name":"one-shot","sound":["sounds/tone.wav"],"playbackmode":"single"}]
+        }))
+        with wave.open(str(single/"sounds/tone.wav"),"wb") as wav:
+            wav.setnchannels(1)
+            wav.setsampwidth(2)
+            wav.setframerate(48000)
+            pcm = [int(12000*math.sin(2*math.pi*440*i/48000)) for i in range(48000)]
+            wav.writeframes(struct.pack("<"+"h"*len(pcm),*pcm))
+        started=time.monotonic()
+        renderer,ready=start_renderer(bg=single)
+        deadline=time.monotonic()+12
+        while not ready.exists():
+            if time.monotonic()>deadline:raise RuntimeError("single sound renderer did not present")
+            if renderer.poll() is not None:raise RuntimeError("single sound renderer exited")
+            time.sleep(.05)
+        time.sleep(2.6)
+        played=sum(n/2/48000 for t,r,n in events if t>=started and r>500)
+        print("SINGLE_PLAYED_SECONDS",round(played,3),flush=True)
+        assert .75<played<1.35,"single sound dropped or replayed queued audio"
+        assert renderer.poll() is None,"single sound ended its renderer"
+        inputs=subprocess.run(["pactl","list","short","sink-inputs"],check=True,
+                              capture_output=True,text=True).stdout.strip()
+        assert not inputs,f"single-sound stream did not finish naturally: {inputs}"
+        renderer.terminate();renderer.wait(timeout=5)
+        print("SINGLE_SOUND_DRAIN_PASSED",flush=True)
+
+        def lingering_helper():
+            for pid in os.listdir("/proc"):
+                if not pid.isdigit() or pid == str(os.getpid()):
+                    continue
+                try:
+                    command = (Path("/proc") / pid / "cmdline").read_bytes()
+                except (OSError, PermissionError):
+                    continue  # process can exit between directory enumeration and read
+                if b"wallforge-render" in command and b"--scene-audio-helper" in command:
+                    return pid
+            return None
+
+        assert lingering_helper() is None, "orphan scene audio helper"
         print("NO_ORPHAN_AUDIO_HELPER_PASSED",flush=True)
     finally:
         exit_monitor.set()

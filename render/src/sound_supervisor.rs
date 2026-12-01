@@ -19,6 +19,14 @@ pub struct Supervisor {
 pub enum Event {
     Idle,
     Ack(u8),
+    /// Lifecycle events are separate from request ACKs and do not clear the
+    /// outstanding command deadline.
+    Prepared,
+    Streaming,
+    Progress,
+    Finished,
+    Failed,
+    Unexpected(u8),
     TimedOut,
     Exited(ExitStatus),
 }
@@ -99,10 +107,18 @@ impl Supervisor {
             self.kill()?;
             return Ok(Event::TimedOut);
         }
-        if self.deadline.is_some() {
+        if let Some(control) = self.control.as_mut() {
             let mut byte = [0];
-            match self.control.as_mut().unwrap().read(&mut byte) {
-                Ok(1) => { self.deadline = None; return Ok(Event::Ack(byte[0])); }
+            match control.read(&mut byte) {
+                Ok(1) => return Ok(match byte[0] {
+                    b'i' => Event::Prepared,
+                    b's' => Event::Streaming,
+                    b't' => Event::Progress,
+                    b'd' => Event::Finished,
+                    b'e' => Event::Failed,
+                    ack if self.deadline.take().is_some() => Event::Ack(ack),
+                    unknown => Event::Unexpected(unknown),
+                }),
                 Ok(0) => return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "helper control closed")),
                 Ok(_) => unreachable!(),
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => {},
@@ -130,6 +146,9 @@ mod tests {
     fn fake_child() {
         let mut input = std::io::stdin().lock();
         let mut stream = unsafe { UnixStream::from_raw_fd(libc::dup(libc::STDIN_FILENO)) };
+        if std::env::var_os("WF_FAKE_STATUS").is_some() {
+            stream.write_all(b"i").unwrap();
+        }
         let mut byte = [0];
         input.read_exact(&mut byte).unwrap();
         if byte[0] == b'a' { stream.write_all(b"y").unwrap(); }
@@ -162,6 +181,37 @@ mod tests {
             assert!(Instant::now() < until, "child not reaped");
             std::thread::yield_now();
         }
+    }
+
+    #[test]
+    fn unsolicited_preparation_event_does_not_ack_a_pending_command() {
+        let mut s = Supervisor::new();
+        let mut cmd = child_command();
+        cmd.env("WF_FAKE_STATUS", "1");
+        s.start(&mut cmd).unwrap();
+        let now = Instant::now();
+        s.request(b'a', Duration::from_secs(3), now).unwrap();
+        let mut prepared = false;
+        let mut acked = false;
+        while !acked {
+            match s.poll(Instant::now()).unwrap() {
+                Event::Prepared => {
+                    assert!(!prepared);
+                    prepared = true;
+                    assert!(s.deadline.is_some(), "startup readiness must not finish command ACK");
+                },
+                Event::Ack(b'y') => {
+                    assert!(prepared);
+                    acked = true;
+                },
+                Event::Idle => {},
+                event => panic!("unexpected status: {event:?}"),
+            }
+            assert!(now.elapsed() < Duration::from_secs(3));
+            std::thread::yield_now();
+        }
+        s.kill().unwrap();
+        reap(&mut s);
     }
 
     #[test]
@@ -226,6 +276,7 @@ mod tests {
     #[test]
     fn helper_dies_when_parent_is_killed() {
         let path = std::env::temp_dir().join(format!("wf-parent-test-{}", std::process::id()));
+        let _ = std::fs::remove_file(&path);
         let mut parent = Command::new(std::env::current_exe().unwrap())
             .args(["--exact", "sound_supervisor::tests::fake_parent", "--ignored"])
             .env("WF_TEST_PID_FILE", &path)

@@ -9,6 +9,9 @@ const PAUSE: u8 = 1;
 const HIDE: u8 = 2;
 const STOP: u8 = 3;
 const DEADLINE: Duration = Duration::from_secs(2);
+const PREPARATION_DEADLINE: Duration = Duration::from_secs(30);
+const CONNECT_DEADLINE: Duration = Duration::from_secs(12);
+const PROGRESS_DEADLINE: Duration = Duration::from_secs(15);
 
 pub struct AudioWorker {
     desired: Arc<AtomicU8>,
@@ -74,6 +77,10 @@ where F: FnOnce(&mut Supervisor) -> std::io::Result<()> {
     let mut applied = PAUSE;
     let mut pending: Option<(u8, u8)> = None;
     let mut exit_by: Option<Instant> = None;
+    let mut prepared_by = Some(Instant::now() + PREPARATION_DEADLINE);
+    let mut connect_by: Option<Instant> = None;
+    let mut streaming = false;
+    let mut last_write: Option<Instant> = None;
     let mut terminating = false;
     loop {
         let now = Instant::now();
@@ -91,7 +98,15 @@ where F: FnOnce(&mut Supervisor) -> std::io::Result<()> {
                 match pending.take() {
                     Some((command, target)) if byte == command => {
                         applied = target;
-                        if target == STOP { exit_by = Some(now + DEADLINE); }
+                        if target == STOP {
+                            exit_by = Some(now + DEADLINE);
+                        } else if target == PLAY {
+                            if !streaming { connect_by = Some(now + CONNECT_DEADLINE); }
+                            else { last_write = Some(now); }
+                        } else {
+                            connect_by = None;
+                            last_write = None; // paused/hidden: no progress required
+                        }
                     }
                     _ => {
                         eprintln!("wallforge-render: note: scene audio helper control error");
@@ -100,6 +115,30 @@ where F: FnOnce(&mut Supervisor) -> std::io::Result<()> {
                     }
                 }
             }
+            Ok(Event::Prepared) => { prepared_by = None; }
+            Ok(Event::Streaming) => {
+                prepared_by = None;
+                connect_by = None;
+                streaming = true;
+                last_write = Some(now);
+            }
+            Ok(Event::Progress) => { last_write = Some(now); }
+            Ok(Event::Finished) => {
+                prepared_by = None;
+                connect_by = None;
+                terminating = true; // helper will exit after sending terminal status
+                exit_by = Some(now + DEADLINE);
+            }
+            Ok(Event::Failed) => {
+                eprintln!("wallforge-render: note: scene audio preparation/playback failed");
+                let _ = supervisor.kill();
+                terminating = true;
+            }
+            Ok(Event::Unexpected(byte)) => {
+                eprintln!("wallforge-render: note: unexpected audio control byte {byte}");
+                let _ = supervisor.kill();
+                terminating = true;
+            }
             Ok(Event::Idle) => {}
             Err(e) => {
                 eprintln!("wallforge-render: note: scene audio helper control failed: {e}");
@@ -107,8 +146,17 @@ where F: FnOnce(&mut Supervisor) -> std::io::Result<()> {
                 terminating = true;
             }
         }
-        if exit_by.is_some_and(|deadline| now >= deadline) && !terminating {
+        if exit_by.is_some_and(|deadline| now >= deadline) {
             eprintln!("wallforge-render: note: scene audio helper teardown timed out; killing");
+            let _ = supervisor.kill();
+            terminating = true;
+            exit_by = None;
+        }
+        if !terminating && (prepared_by.is_some_and(|deadline| now >= deadline)
+            || connect_by.is_some_and(|deadline| now >= deadline)
+            || (applied == PLAY && streaming
+                && last_write.is_some_and(|last| now.duration_since(last) >= PROGRESS_DEADLINE))) {
+            eprintln!("wallforge-render: note: scene audio startup or playback stalled; killing helper");
             let _ = supervisor.kill();
             terminating = true;
         }

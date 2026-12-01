@@ -478,6 +478,7 @@ mod tests {
         assert_eq!(r["capability"]["status"], "partial");
     }
 
+    #[test]
     fn sound_metadata_and_visibility() {
         let project = json!({"general": {"properties": {"loudness": {"value": 0.25}}}});
         let props = Props::load(&project, &[("loudness".into(), "0.6".into())]);
