@@ -72,10 +72,10 @@ def _fmt(spec: dict, val) -> str:
 _web_missing: str | None = None
 
 
-def web_missing() -> str:
-    """Empty when web wallpapers can play, else the packages that are missing."""
+def web_missing(*, refresh=False) -> str:
+    """Empty when web wallpapers can play. The daemon may refresh capabilities."""
     global _web_missing
-    if _web_missing is None:
+    if refresh or _web_missing is None:
         try:
             _web_missing = webplayer.available()
         except Exception as e:

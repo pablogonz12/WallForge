@@ -291,11 +291,17 @@ class SupervisorTests(unittest.TestCase):
     def test_deterministic_web_unavailability_does_not_exhaust_crash_budget(self):
         self.live = live(("DP-2", "A"))
         self.sup.items = {"1": SimpleNamespace(id="1", broken="", kind="web")}
-        state = {"missing": "GNOME has no layer-shell"}
-        self.eng.web_missing = lambda: state["missing"]
+        state = {"missing": "GNOME has no layer-shell", "checks": 0}
+        def probe(*, refresh=False):
+            self.assertTrue(refresh)
+            state["checks"] += 1
+            return state["missing"]
+        self.eng.web_missing = probe
         with self.assertLogs("wallforge.daemon", level="WARNING") as logs:
             for _ in range(20):
                 self.tick(dt=4)
+        self.assertEqual(state["checks"], 3)
+        self.assertEqual(self.sup.wait_hint(self.cfg, self.live, normal=5), 5)
         self.assertEqual(self.eng.started, [])
         self.assertEqual(self.sup.starts["DP-2"], [])
         self.assertEqual(self.sup.gave_up, {})
@@ -303,6 +309,33 @@ class SupervisorTests(unittest.TestCase):
         state["missing"] = ""
         self.tick(dt=31)
         self.assertEqual(self.eng.started, ["DP-2"])
+
+    def test_replaced_web_assignment_starts_without_stale_throttle(self):
+        self.live = live(("DP-2", "A"))
+        self.sup.items = {
+            "1": SimpleNamespace(id="1", broken="", kind="web"),
+            "2": SimpleNamespace(id="2", broken="", kind="video"),
+        }
+        self.eng.web_missing = lambda *, refresh=False: "GNOME has no layer-shell"
+        self.tick(dt=0)
+        self.assertIn("DP-2", self.sup.web_deferred)
+        self.cfg.data["outputs"]["DP-2"]["id"] = "2"
+        self.tick(dt=0.1)
+        self.assertEqual(self.eng.started, ["DP-2"])
+        self.assertNotIn("DP-2", self.sup.web_deferred)
+
+    def test_stacking_guard_respects_unavailable_web_throttle(self):
+        self.live = live(("DP-2", "A"))
+        self.sup.items = {"1": SimpleNamespace(id="1", broken="", kind="web")}
+        calls = []
+        self.eng.web_missing = lambda *, refresh=False: (calls.append(self.t[0]) or "GNOME has no layer-shell")
+        self.eng.alive.add("DP-2")
+        self.sup.began["DP-2"] = self.t[0] - 10
+        layers = [("wallforge","DP-2","background"), ("foreign","DP-2","background")]
+        with self.assertLogs("wallforge.daemon", level="WARNING"):
+            for _ in range(15):
+                self.tick(layers, dt=2)
+        self.assertEqual(len(calls), 1)
 
     def test_missing_item_is_not_counted_as_a_failed_start(self):
         self.live = live(("DP-2", "A"))
