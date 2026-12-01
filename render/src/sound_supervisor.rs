@@ -33,6 +33,12 @@ pub enum Event {
 
 // Called only after fork, before exec; uses async-signal-safe operations.
 unsafe fn protect_parent(expected: libc::pid_t) -> io::Result<()> {
+    // A setuid binary or file capability must not elevate this helper.
+    // This is hardening, not a filesystem/network sandbox: the decoder still
+    // has the desktop user's ordinary access until a dedicated sandbox exists.
+    if libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0 {
+        return Err(io::Error::last_os_error());
+    }
     if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) != 0 {
         return Err(io::Error::last_os_error());
     }

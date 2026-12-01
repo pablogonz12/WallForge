@@ -166,6 +166,20 @@ impl Vfs {
         if let Some(a) = &self.assets { if let Some(d) = Self::from_disk(a, name) { return Some(d); } }
         None
     }
+    /// A metadata file that must come from the wallpaper root (never from
+    /// scene.pkg or the shared assets directory). Descriptor-relative open,
+    /// regular-file check and byte limit are enforced before parsing JSON.
+    pub(crate) fn read_loose_bounded(root: &Path, name: &str, limit: usize) -> Result<Vec<u8>, String> {
+        let mut file = Self::disk_file(root, name)
+            .ok_or_else(|| format!("{name} is missing, a symlink or not a regular contained file"))?;
+        if file.metadata().map_err(|e| e.to_string())?.len() > limit as u64 {
+            return Err(format!("{name} exceeds {limit} byte limit"));
+        }
+        let mut bytes = Vec::new();
+        file.take(limit as u64 + 1).read_to_end(&mut bytes).map_err(|e| e.to_string())?;
+        if bytes.len() > limit { return Err(format!("{name} exceeds {limit} byte limit")); }
+        Ok(bytes)
+    }
     /// Audio helper reads exactly the same trusted regular files as the renderer.
     /// Bound memory before allocation and never follow a symlink in either root.
     pub fn read_bounded(&self, name: &str, limit: usize) -> Result<Vec<u8>, String> {
@@ -305,6 +319,25 @@ mod tests {
         assert!(vfs.pkg.is_none());
         assert!(!vfs.exists("gifscene.pkg"), "FIFOs must not be treated as assets");
         assert!(vfs.read("gifscene.pkg").is_none());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn loose_metadata_uses_bounded_nofollow_opens() {
+        use std::os::unix::fs::symlink;
+        let root = std::env::temp_dir().join(format!("wf-loose-metadata-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("wallpaper")).unwrap();
+        let project = root.join("wallpaper/project.json");
+        std::fs::write(&project, b"{\"type\":\"scene\"}").unwrap();
+        assert_eq!(Vfs::read_loose_bounded(&root.join("wallpaper"), "project.json", 64).unwrap(),
+                   b"{\"type\":\"scene\"}");
+        assert!(Vfs::read_loose_bounded(&root.join("wallpaper"), "project.json", 5)
+                .unwrap_err().contains("exceeds"));
+        std::fs::rename(&project, root.join("outside.json")).unwrap();
+        symlink(root.join("outside.json"), &project).unwrap();
+        assert!(Vfs::read_loose_bounded(&root.join("wallpaper"), "project.json", 64).is_err());
         std::fs::remove_dir_all(root).unwrap();
     }
 

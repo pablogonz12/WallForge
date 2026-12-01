@@ -36,6 +36,23 @@ with tempfile.TemporaryDirectory(prefix="wf-sound-wayland-") as t:
     recorder=None
     reader=None
     events=[]
+    helpers_started_by_this_test = {}
+    def track_own_helpers():
+        if renderer is None or renderer.poll() is not None:
+            return
+        for pid in os.listdir("/proc"):
+            if not pid.isdigit():
+                continue
+            try:
+                proc=Path("/proc") / pid
+                cmd=(proc / "cmdline").read_bytes()
+                if b"--scene-audio-helper" not in cmd or b"wallforge-render" not in cmd:
+                    continue
+                stat=(proc / "stat").read_text().rsplit(")",1)[1].split()
+                if int(stat[1]) == renderer.pid:
+                    helpers_started_by_this_test[pid]=stat[19]  # kernel PID birth time
+            except (OSError, ValueError, IndexError):
+                continue
     exit_monitor=threading.Event()
     try:
         deadline=time.monotonic()+12
@@ -66,7 +83,10 @@ with tempfile.TemporaryDirectory(prefix="wf-sound-wayland-") as t:
         phases=[]
         def stage(name, duration):
             start=time.monotonic()
-            time.sleep(duration)
+            until=start+duration
+            while time.monotonic()<until:
+                track_own_helpers()
+                time.sleep(min(.05,max(.001,until-time.monotonic())))
             end=time.monotonic()
             rs=[r for t,r,_ in events if start+.35<t<end-.1]
             # Some paused null sinks do not emit zeros; an empty period is
@@ -182,17 +202,19 @@ with tempfile.TemporaryDirectory(prefix="wf-sound-wayland-") as t:
         print("SINGLE_SOUND_DRAIN_PASSED",flush=True)
 
         def lingering_helper():
-            for pid in os.listdir("/proc"):
-                if not pid.isdigit() or pid == str(os.getpid()):
-                    continue
+            # Only verify helpers proven to be children of the renderers this
+            # test launched. A different user's unrelated scene-audio helper
+            # cannot be mistaken for an orphan. PID birth time prevents reuse.
+            for pid,started in helpers_started_by_this_test.items():
                 try:
-                    command = (Path("/proc") / pid / "cmdline").read_bytes()
-                except (OSError, PermissionError):
-                    continue  # process can exit between directory enumeration and read
-                if b"wallforge-render" in command and b"--scene-audio-helper" in command:
+                    stat=(Path("/proc") / pid / "stat").read_text().rsplit(")",1)[1].split()
+                except (OSError, IndexError):
+                    continue
+                if stat[19] == started and stat[0] != "Z":
                     return pid
             return None
 
+        assert helpers_started_by_this_test, "the test never observed its own audio helper"
         assert lingering_helper() is None, "orphan scene audio helper"
         print("NO_ORPHAN_AUDIO_HELPER_PASSED",flush=True)
     finally:

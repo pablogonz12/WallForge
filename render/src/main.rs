@@ -51,6 +51,23 @@ extern "C" fn on_usr1(_: i32) {
     wake_signal_pipe();
 }
 static SIG_PIPE_W: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(-1);
+
+// A wake pipe is preferable because hidden/paused renderers can sleep
+// indefinitely. If FD allocation fails, preserve availability by checking
+// signal state at a bounded rate instead of terminating the renderer.
+fn poll_timeout(computed: i32, pipe_ok: bool) -> i32 {
+    if pipe_ok { computed } else if computed < 0 { 250 } else { computed.min(250) }
+}
+
+#[cfg(test)]
+#[test]
+fn pipe_failure_retains_bounded_signal_poll() {
+    assert_eq!(poll_timeout(-1, true), -1);
+    assert_eq!(poll_timeout(600, true), 600);
+    assert_eq!(poll_timeout(-1, false), 250);
+    assert_eq!(poll_timeout(600, false), 250);
+    assert_eq!(poll_timeout(30, false), 30);
+}
 // Both pipe ends remain open until process exit. A full nonblocking pipe already
 // contains a wakeup; preserve errno because this can interrupt arbitrary code.
 fn wake_signal_pipe() {
@@ -432,10 +449,12 @@ fn main() {
     if std::env::var_os("WALLFORGE_FFMPEG_LOG").is_none() { unsafe { ffmpeg_sys_next::av_log_set_level(ffmpeg_sys_next::AV_LOG_QUIET) }; }
     let wd_base = Instant::now();
     spawn_watchdog(wd_base);
-    let mut sig_pipe = [0i32; 2];
-    unsafe {
-        if libc::pipe2(sig_pipe.as_mut_ptr(), libc::O_NONBLOCK | libc::O_CLOEXEC) != 0 { fatal("cannot create signal wake pipe"); }
+    let mut sig_pipe = [-1i32; 2];
+    let wake_pipe_ok = unsafe { libc::pipe2(sig_pipe.as_mut_ptr(), libc::O_NONBLOCK | libc::O_CLOEXEC) == 0 };
+    if wake_pipe_ok {
         SIG_PIPE_W.store(sig_pipe[1], Ordering::SeqCst);
+    } else {
+        eprintln!("wallforge-render: note: signal wake pipe unavailable; using timed fallback");
     }
     unsafe {
         let mut sa: libc::sigaction = std::mem::zeroed();
@@ -659,8 +678,9 @@ fn main() {
             };
             // Frame just presented and the next one is not due yet: the compositor's events (frame done, buffer
             // release) would each wake us. Sleep on the signal pipe only until the frame is due, then read them all at once.
-            let sleep_only = !app.cb_ready && !first && next_due > now && last_render.elapsed() < period * 3;
+            let sleep_only = wake_pipe_ok && !app.cb_ready && !first && next_due > now && last_render.elapsed() < period * 3;
             let timeout_ms = if sleep_only { let r = next_due - now; let t = r.as_micros().div_ceil(1000).clamp(1, 3_600_000) as i32; if timeout_ms >= 0 { t.min(timeout_ms) } else { t } } else { timeout_ms };
+            let timeout_ms = poll_timeout(timeout_ms, wake_pipe_ok);
             let r = unsafe { libc::poll(fds.as_mut_ptr().add(sleep_only as usize), 2 - sleep_only as libc::nfds_t, timeout_ms) };
             if r > 0 && fds[1].revents != 0 { let mut junk = [0u8; 16]; unsafe { libc::read(sig_pipe[0], junk.as_mut_ptr() as *mut _, 16); } } // USR1/USR2 wake-ups: drain, or poll() spins
             if dbg { if sleep_only { st_to += 1 } else { st_ev += 1 } }

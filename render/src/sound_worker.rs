@@ -66,6 +66,10 @@ impl Drop for AudioWorker {
     }
 }
 
+fn connection_deadline(prepared: bool, applied: u8, streaming: bool, now: Instant) -> Option<Instant> {
+    (prepared && applied == PLAY && !streaming).then_some(now + CONNECT_DEADLINE)
+}
+
 fn supervise<F>(spawn: F, desired: Arc<AtomicU8>, source: Option<Box<dyn Fn() -> u8 + Send>>)
 where F: FnOnce(&mut Supervisor) -> std::io::Result<()> {
     let mut supervisor = Supervisor::new();
@@ -101,8 +105,8 @@ where F: FnOnce(&mut Supervisor) -> std::io::Result<()> {
                         if target == STOP {
                             exit_by = Some(now + DEADLINE);
                         } else if target == PLAY {
-                            if !streaming { connect_by = Some(now + CONNECT_DEADLINE); }
-                            else { last_write = Some(now); }
+                            connect_by = connection_deadline(prepared_by.is_none(), applied, streaming, now);
+                            if streaming { last_write = Some(now); }
                         } else {
                             connect_by = None;
                             last_write = None; // paused/hidden: no progress required
@@ -115,7 +119,13 @@ where F: FnOnce(&mut Supervisor) -> std::io::Result<()> {
                     }
                 }
             }
-            Ok(Event::Prepared) => { prepared_by = None; }
+            Ok(Event::Prepared) => {
+                prepared_by = None;
+                // A resume ACK can arrive before the helper finishes its
+                // bounded decode phase. Start the Pulse connect budget only
+                // after both preparation and resume have completed.
+                connect_by = connection_deadline(true, applied, streaming, now);
+            }
             Ok(Event::Streaming) => {
                 prepared_by = None;
                 connect_by = None;
@@ -224,6 +234,15 @@ mod tests {
             assert!(Instant::now() < until, "missing command sequence {:?}", needle);
             std::thread::sleep(Duration::from_millis(5));
         }
+    }
+
+    #[test]
+    fn connection_deadline_starts_only_after_preparation_and_resume() {
+        let now = Instant::now();
+        assert!(connection_deadline(false, PLAY, false, now).is_none());
+        assert!(connection_deadline(true, PAUSE, false, now).is_none());
+        assert!(connection_deadline(true, PLAY, true, now).is_none());
+        assert_eq!(connection_deadline(true, PLAY, false, now), Some(now + CONNECT_DEADLINE));
     }
 
     #[test]

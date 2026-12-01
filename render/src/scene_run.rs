@@ -61,7 +61,24 @@ pub fn is_scene(bg: &Path) -> bool {
 }
 
 pub fn load(args: &Args) -> Result<(Vfs, Scene), String> {
-    load_scene(&args.bg, args.assets_dir.clone(), &args.props)
+    let (vfs, mut scene) = load_scene(&args.bg, args.assets_dir.clone(), &args.props)?;
+    if args.disable_bloom { scene.bloom = None; }
+    Ok((vfs, scene))
+}
+
+#[cfg(test)]
+#[test]
+fn audio_metadata_parsing_rejects_oversized_project_and_scene() {
+    let root = std::env::temp_dir().join(format!("wf-audio-json-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    let proj = root.join("project.json");
+    std::fs::write(&proj, vec![b'x'; 4 * 1024 * 1024 + 1]).unwrap();
+    assert!(load_audio_scene(&root, None, &[]).err().unwrap().contains("byte limit"));
+    std::fs::write(&proj, br#"{"type":"scene","file":"scene.json"}"#).unwrap();
+    std::fs::write(root.join("scene.json"), vec![b'x'; 16 * 1024 * 1024 + 1]).unwrap();
+    assert!(load_audio_scene(&root, None, &[]).err().unwrap().contains("budget"));
+    std::fs::remove_dir_all(root).unwrap();
 }
 
 /// Shared scene loading path for the renderer.
@@ -75,14 +92,36 @@ pub(crate) fn load_audio_scene(dir: &Path, assets: Option<std::path::PathBuf>, o
 }
 
 fn load_scene_inner(dir: &Path, assets: Option<std::path::PathBuf>, overrides: &[(String, String)], audio: bool) -> Result<(Vfs, Scene), String> {
-    let txt = std::fs::read_to_string(dir.join("project.json")).map_err(|e| format!("project.json: {e}"))?;
-    let proj: serde_json::Value = crate::pkg::parse_json(&txt).ok_or("project.json: invalid JSON")?;
+    // The interactive renderer preserves its established loading behavior.
+    // The isolated audio helper has a second independent parse of attacker-
+    // supplied scene metadata, so enforce byte caps and no-follow here.
+    const PROJECT_LIMIT: usize = 4 * 1024 * 1024;
+    const SCENE_LIMIT: usize = 16 * 1024 * 1024;
+    let project = if audio {
+        let data = Vfs::read_loose_bounded(dir, "project.json", PROJECT_LIMIT)?;
+        let txt = std::str::from_utf8(&data).map_err(|_| "project.json: invalid UTF-8")?;
+        crate::pkg::parse_json(txt)
+    } else {
+        let txt = std::fs::read_to_string(dir.join("project.json")).map_err(|e| format!("project.json: {e}"))?;
+        crate::pkg::parse_json(&txt)
+    };
+    let proj: serde_json::Value = project.ok_or("project.json: invalid JSON")?;
     let props = Props::load(&proj, overrides);
     let vfs = if audio { Vfs::open_audio(dir, assets, 128 * 1024 * 1024)? } else { Vfs::open(dir, assets)? };
     let file = proj["file"].as_str().unwrap_or("scene.json").to_string();
-    let j = vfs.read_json(&file).or_else(|| vfs.read_json("scene.json")).ok_or_else(|| format!("{file} not found in the wallpaper"))?;
-    let mut s = scene::parse(&j, &props)?;
-    if args.disable_bloom { s.bloom = None; }
+    let j = if audio {
+        let bounded = |name: &str| -> Result<serde_json::Value, String> {
+            let data = vfs.read_bounded(name, SCENE_LIMIT)
+                .map_err(|e| format!("scene JSON {name}: {e}"))?;
+            let txt = std::str::from_utf8(&data).map_err(|_| format!("scene JSON {name}: invalid UTF-8"))?;
+            crate::pkg::parse_json(txt).ok_or_else(|| format!("scene JSON {name}: invalid JSON"))
+        };
+        bounded(&file).or_else(|_| bounded("scene.json"))?
+    } else {
+        vfs.read_json(&file).or_else(|| vfs.read_json("scene.json"))
+            .ok_or_else(|| format!("{file} not found in the wallpaper"))?
+    };
+    let s = scene::parse(&j, &props)?;
     Ok((vfs, s))
 }
 
@@ -108,10 +147,11 @@ pub fn run(args: Args) {
 
     if let Some(path) = args.screenshot.clone() { return screenshot(&args, vfs, scn, &path); }
 
-    let mut sig_pipe = [0i32; 2];
+    let mut sig_pipe = [-1i32; 2];
+    let wake_pipe_ok = unsafe { libc::pipe2(sig_pipe.as_mut_ptr(), libc::O_NONBLOCK | libc::O_CLOEXEC) == 0 };
     unsafe {
-        if libc::pipe2(sig_pipe.as_mut_ptr(), libc::O_NONBLOCK | libc::O_CLOEXEC) != 0 { fatal("cannot create signal wake pipe"); }
-        SIG_PIPE_W.store(sig_pipe[1], Ordering::SeqCst);
+        if wake_pipe_ok { SIG_PIPE_W.store(sig_pipe[1], Ordering::SeqCst); }
+        else { eprintln!("wallforge-render: note: signal wake pipe unavailable; using timed fallback"); }
         let mut sa: libc::sigaction = std::mem::zeroed();
         sa.sa_sigaction = crate::on_signal as *const () as usize;
         libc::sigaction(libc::SIGTERM, &sa, std::ptr::null_mut());
@@ -289,6 +329,7 @@ pub fn run(args: Args) {
                 None => -1,
                 Some(d) => { let r = d.saturating_duration_since(now); (r.as_micros().div_ceil(1000) as i32).clamp(if r.is_zero() { 0 } else { 1 }, 3_600_000) }
             };
+            let timeout_ms = crate::poll_timeout(timeout_ms, wake_pipe_ok);
             let r = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, timeout_ms) };
             if r > 0 && fds[1].revents != 0 { let mut junk = [0u8; 16]; unsafe { libc::read(sig_pipe[0], junk.as_mut_ptr() as *mut _, 16); } } // USR1/USR2 wake-ups: drain, or poll() spins
             if r > 0 && fds[0].revents != 0 {

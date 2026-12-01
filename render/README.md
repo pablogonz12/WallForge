@@ -93,7 +93,12 @@ triggers remain unsupported.
 The helper rejects package archives larger than 128 MiB before reading them;
 the normal renderer's package loading is unchanged. A helper can therefore
 hold a second package copy up to that limit, plus parser, scene and decoder
-allocations; project and loose scene JSON reads are not covered by this limit.
+allocations. The helper separately limits the project metadata to 4 MiB and
+each scene JSON to 16 MiB; project.json is opened using a regular-file
+descriptor-relative no-follow path. These limits do not bound total process
+address space, and opting into scene sound still runs a native FFmpeg decoder
+under the desktop user's permissions; protocol and format allowlists are not
+a full operating-system sandbox.
 Individual compressed sounds are limited to 16 MiB, cumulative
 compressed input to 32 MiB, retained PCM to 32 MiB, and voices to 32. Decoding
 uses an anonymous memory-backed file, not a named temporary file.
