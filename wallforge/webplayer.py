@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import ctypes
 import json
+import os
 import signal
 import sys
 from pathlib import Path
@@ -21,7 +22,16 @@ COMM = b"wallforge-web"  # process name, so engine.find_pids() can find the play
 
 
 def available() -> str:
-    """Empty when web wallpapers can play here, else what is missing."""
+    """Empty when WebKit layer-shell wallpapers can actually appear here.
+
+    Checking only the typelib is misleading on GNOME: its compositor does not
+    advertise the layer-shell protocol, even when Gtk4LayerShell is installed.
+    The windowed screenshot/import path bypasses this predicate intentionally.
+    """
+    desktop = ":".join((os.environ.get("XDG_CURRENT_DESKTOP", ""),
+                        os.environ.get("XDG_SESSION_DESKTOP", ""))).lower()
+    if "gnome" in desktop:
+        return "GNOME Shell does not support layer-shell web wallpapers (see docs/gnome-web-design.md)"
     import gi
     miss = []
     for ns, ver, pkg in (("WebKit", "6.0", "webkitgtk-6.0"), ("Gtk4LayerShell", "1.0", "gtk4-layer-shell")):

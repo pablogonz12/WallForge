@@ -162,7 +162,9 @@ Keyboard: `Ctrl+F` search · `Ctrl+R` random wallpaper · `Ctrl+Shift+N` rotate 
   | KDE Plasma (Wayland) | `wlr-layer-shell` (KWin has implemented it since Plasma 5.20) | KWin 6.8 |
   | GNOME 51 | the bundled GNOME Shell extension (Settings > Setup > Install GNOME extension, or `install.sh`; log out and in once) | GNOME Shell 51, video wallpapers, headless |
 
-  On GNOME, web wallpapers are not supported yet (the web player needs layer-shell), and the extension's `metadata.json`
+  On GNOME, web wallpapers are not supported yet (the web player needs layer-shell). WallForge reports this
+  explicitly instead of implying that another package will fix it; see the [GNOME web-wallpaper design](docs/gnome-web-design.md)
+  for the proposed extension-side window bridge. The extension's `metadata.json`
   lists only GNOME Shell 51, the one version it was tested on (older and newer versions are untested).
   `make zip` (`tools/gnome-ext-zip.sh`) builds the extensions.gnome.org upload zip with `gnome-extensions pack`.
 - Python 3.11+, GTK 4, libadwaita 1.5+, PyGObject, Pillow, aiohttp, ffmpeg. For the renderer: Rust, clang, libva and
