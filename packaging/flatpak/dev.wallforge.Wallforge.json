@@ -1,0 +1,77 @@
+{
+  "app-id": "dev.wallforge.Wallforge",
+  "runtime": "org.gnome.Platform",
+  "runtime-version": "51",
+  "sdk": "org.gnome.Sdk",
+  "command": "wallforge",
+  "finish-args": [
+    "--share=ipc",
+    "--share=network",
+    "--socket=wayland",
+    "--socket=pulseaudio",
+    "--device=dri",
+    "--filesystem=xdg-data/Steam/steamapps/workshop/content/431960:ro",
+    "--filesystem=xdg-data/Steam/steamapps/common/wallpaper_engine/assets:ro"
+  ],
+  "modules": [
+    {
+      "name": "gtk4-layer-shell",
+      "buildsystem": "meson",
+      "config-opts": [
+        "-Dtests=false",
+        "-Dsmoke-tests=false",
+        "-Ddocs=false",
+        "-Dexamples=false",
+        "-Dvapi=false",
+        "-Dintrospection=true"
+      ],
+      "sources": [
+        {
+          "type": "git",
+          "url": "https://github.com/wmww/gtk4-layer-shell.git",
+          "tag": "v1.3.0",
+          "commit": "1c963c51514581c41b9bdae08cdf69171265cdda"
+        }
+      ]
+    },
+    "python3-pybind11.json",
+    "python3-wallforge-deps.json",
+    {
+      "name": "wallforge",
+      "buildsystem": "simple",
+      "build-options": {
+        "append-path": "/usr/lib/sdk/rust-stable/bin:/usr/lib/sdk/llvm22/bin",
+        "env": {
+          "CARGO_NET_OFFLINE": "true",
+          "LIBCLANG_PATH": "/usr/lib/sdk/llvm22/lib"
+        },
+        "build-args": [
+          "--env=FLATPAK_ENABLE_SDK_EXT=rust-stable,llvm22"
+        ]
+      },
+      "build-commands": [
+        "mkdir -p .cargo && cp cargo/config .cargo/config.toml",
+        "cargo build --release --offline --locked --manifest-path render/Cargo.toml",
+        "install -Dm755 render/target/release/wallforge-render /app/lib/wallforge/wallforge-render",
+        "install -d /app/lib/wallforge",
+        "cp -a wallforge /app/lib/wallforge/",
+        "find /app/lib/wallforge -type d -name __pycache__ -prune -exec rm -rf {} +",
+        "install -d /app/bin",
+        "printf '#!/bin/sh\\nexec env PYTHONPATH=/app/lib/wallforge /usr/bin/python3 -m wallforge \"$@\"\\n' > /app/bin/wallforge",
+        "chmod 755 /app/bin/wallforge",
+        "install -d /app/share/applications",
+        "sed 's|@EXEC@|wallforge|' data/dev.wallforge.Wallforge.desktop.in > /app/share/applications/dev.wallforge.Wallforge.desktop",
+        "install -Dm644 assets/wallforge.svg /app/share/icons/hicolor/scalable/apps/dev.wallforge.Wallforge.svg",
+        "install -Dm644 assets/wallforge-symbolic.svg /app/share/icons/hicolor/symbolic/apps/dev.wallforge.Wallforge-symbolic.svg",
+        "install -Dm644 packaging/flatpak/dev.wallforge.Wallforge.metainfo.xml /app/share/metainfo/dev.wallforge.Wallforge.metainfo.xml"
+      ],
+      "sources": [
+        {
+          "type": "dir",
+          "path": "../.."
+        },
+        "cargo-sources.json"
+      ]
+    }
+  ]
+}

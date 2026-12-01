@@ -32,6 +32,10 @@ def available() -> str:
                         os.environ.get("XDG_SESSION_DESKTOP", ""))).lower()
     if "gnome" in desktop:
         return "GNOME Shell does not support layer-shell web wallpapers (see docs/gnome-web-design.md)"
+    if (os.environ.get("FLATPAK_ID") or Path("/.flatpak-info").is_file()) and any(
+        name in desktop for name in ("niri", "sway", "hyprland")
+    ):
+        return "Flatpak Wayland security context blocks layer-shell on this compositor"
     import gi
     miss = []
     for ns, ver, pkg in (("WebKit", "6.0", "webkitgtk-6.0"), ("Gtk4LayerShell", "1.0", "gtk4-layer-shell")):

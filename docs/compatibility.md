@@ -10,6 +10,12 @@ and frames were submitted, but without compositor presentation-feedback or
 working screenshot capture they do not prove final visible presentation.
 See [the dated Hyprland report](hyprland-acceptance-2026-12-01.md).
 
+On Flatpak, the source-build recipe can run its UI and diagnostics, but
+the niri, Sway and Hyprland compositors restrict layer-shell for sandboxed
+Wayland connections. Those sessions need a separate host-side display bridge
+before Flatpak wallpaper surfaces work. The ordinary host installation is not
+affected. See [Flatpak limitations](../packaging/flatpak/README.md).
+
 ## By type
 
 | Type | Player | Status |

@@ -200,6 +200,18 @@ sudo pacman -Syu wallforge
 Those packages are unsigned and the repository sets `SigLevel = Optional`; if you sign your own repositories, build
 from source instead. What is published, and how it is built, is in [`packaging/arch-repo/`](packaging/arch-repo).
 
+### Flatpak (experimental, sandbox-restricted)
+
+The [Flatpak source-build recipe](packaging/flatpak/README.md) includes the
+GTK/libadwaita UI, native Rust renderer, WebKit and layer-shell library. It can
+be built and diagnosed with the GNOME 51 SDK. **The Flatpak is not a universal
+wallpaper player:** niri, Sway and Hyprland do not grant the layer-shell
+protocol to Flatpak's restricted Wayland clients, so these sessions need the
+native host package until a trusted host display client is available. The
+Flatpak does not install a host systemd service or GNOME extension and has
+read-only access to selected Steam directories. It is not distributed on
+Flathub. See [issue #13](https://github.com/pablogonz12/WallForge/issues/13).
+
 ### AUR
 
 A `wallforge-git` PKGBUILD is in [`packaging/aur/`](packaging/aur). It is not on the AUR yet (the AUR pauses new
