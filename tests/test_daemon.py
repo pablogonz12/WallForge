@@ -313,6 +313,46 @@ class SupervisorTests(unittest.TestCase):
         self.tick()
         self.assertEqual(self.eng.stopped, ["HDMI-A-2"])
 
+    def test_all_outputs_disabled_stop_renderers_without_losing_assignments(self):
+        from copy import deepcopy
+        saved = deepcopy(self.cfg.data["outputs"])
+        self.eng.alive.update(saved)
+        previous = self.live
+        self.live = []
+        self.tick()
+        self.assertEqual(set(self.eng.stopped), set(saved))
+        self.assertEqual(self.cfg.data["outputs"], saved)
+        self.live = previous
+        self.tick()
+        self.tick()
+        self.assertEqual(sorted(self.eng.started), sorted(saved))
+
+    def test_disabled_output_stays_dormant_then_starts_once_on_enable(self):
+        import json
+        from copy import deepcopy
+
+        from test_monitors import niri_output
+
+        saved = deepcopy(self.cfg.data["outputs"])
+        self.eng.alive.update({"DP-2", "HDMI-A-2"})
+        data = {"DP-2": niri_output(False), "HDMI-A-2": niri_output()}
+        data["DP-2"].update(make="A", model="", serial="")
+        data["HDMI-A-2"].update(make="B", model="", serial="")
+        # Retain the fixture's identities while exercising the real niri filter.
+        with mock.patch.object(monitors, "_run", side_effect=lambda _: json.dumps(data)), \
+             mock.patch.object(monitors, "make_ident", side_effect=lambda make, *_: make):
+            self.live = monitors._niri()
+            for _ in range(4):
+                self.tick(dt=daemon.GIVE_UP_FOR)
+            self.assertEqual(self.eng.started, [])
+            self.assertEqual(self.cfg.data["outputs"], saved)
+            data["DP-2"].update(current_mode=0, logical={"width": 1920, "height": 1080})
+            self.live = monitors._niri()
+            self.tick()
+            self.tick()
+        self.assertEqual(self.eng.started, ["DP-2"])
+        self.assertNotIn("DP-2", self.sup.gave_up)
+
     def test_renumbered_connector_still_starts_the_right_wallpaper(self):
         self.cfg.data["outputs"] = {"DP-3": {"id": "1", "ident": "A"}}
         self.live = live(("DP-5", "A"))
@@ -364,7 +404,7 @@ class XdgMigrationTests(unittest.TestCase):
             f.write_text(f"[Desktop Entry]\nExec={autostart.launcher()} --restore\n")
             with mock.patch.object(autostart, "XDG_FILE", f):
                 self.assertTrue(autostart._write(f, autostart.xdg_text()))
-                self.assertIn("--daemon", f.read_text())
+                self.assertIn("--session-start", f.read_text())
                 self.assertNotIn("--restore", f.read_text())
                 self.assertFalse(autostart._write(f, autostart.xdg_text()))  # idempotent
 
