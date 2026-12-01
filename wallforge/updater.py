@@ -1,99 +1,108 @@
-"""Check GitHub for a newer WallForge and update when it is a git checkout.
-
-Git checkout: `git pull --ff-only`. Package install (AUR etc.): only tell the user, the package manager updates it.
-"""
+"""Check revisions and deploy validated app/renderer pairs without mutating a live checkout."""
 from __future__ import annotations
 
+import ast
+import os
+import re
+import shutil
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
+
+from . import deploy
 
 REPO = "https://github.com/pablogonz12/WallForge"
 ROOT = Path(__file__).resolve().parent.parent
 
 
-def _git(*args, cwd=ROOT, timeout=25) -> str:
-    r = subprocess.run(["git", *args], cwd=cwd, capture_output=True, text=True, timeout=timeout)
-    if r.returncode:
-        raise RuntimeError(r.stderr.strip() or "git failed")
-    return r.stdout.strip()
+def _git(*args, cwd=None, timeout=25) -> str:
+    return deploy._run(["git", *args], cwd=ROOT if cwd is None else cwd, timeout=timeout).strip()
 
 
 def kind() -> str:
-    """'git' for a clone, 'package' for a system install, 'other'."""
+    """Managed source installation, legacy Git checkout, system package, or unknown."""
+    record = deploy.metadata(ROOT)
+    if record:
+        return "managed" if record.get("prefix") == str(ROOT) else "other"
     if (ROOT / ".git").exists():
         return "git"
-    return "package" if str(ROOT).startswith(("/usr", "/opt")) else "other"
+    return "package" if any(ROOT.is_relative_to(p) for p in (Path("/usr"), Path("/opt"))) else "other"
 
 
 def current_commit() -> str | None:
+    record = deploy.metadata(ROOT)
+    if record:
+        try:
+            if deploy.payload(ROOT) == record["files"]:
+                return record["source"].get("commit")
+        except (OSError, RuntimeError):
+            pass
+        return None
     if kind() == "git":
         try:
-            return _git("rev-parse", "HEAD")
-        except Exception:
+            return deploy._source_identity(ROOT, ROOT, deploy.payload(ROOT))["commit"]
+        except (OSError, RuntimeError):
             return None
     try:
-        from . import _build  # written by the AUR package at build time
-        return _build.COMMIT
-    except Exception:
-        return None
+        # Package metadata is data, not arbitrary code to execute during an update check.
+        module = ast.parse((ROOT / "wallforge/_build.py").read_text())
+        for node in module.body:
+            if isinstance(node, ast.Assign) and any(isinstance(t, ast.Name) and t.id == "COMMIT" for t in node.targets):
+                value = ast.literal_eval(node.value)
+                return value if isinstance(value, str) else None
+    except (OSError, ValueError, SyntaxError):
+        pass
+    return None
 
 
 def latest_commit() -> str:
-    out = _git("ls-remote", REPO, "HEAD", cwd="/")
-    return out.split()[0]
+    out = _git("ls-remote", REPO, "refs/heads/main", cwd="/")
+    commit = out.split()[0] if out.split() else ""
+    if not re.fullmatch(r"[a-fA-F0-9]{40}|[a-fA-F0-9]{64}", commit):
+        raise RuntimeError("The remote did not return a valid main revision")
+    return commit
 
 
 def check() -> dict:
-    """{'available': bool, 'kind': str, 'current': str|None, 'latest': str}. Raises on network trouble."""
-    latest = latest_commit()
-    cur = current_commit()
-    return {"available": bool(cur) and cur != latest, "kind": kind(), "current": cur, "latest": latest}
-
-
-def _healthy() -> bool:
-    """The freshly pulled code must at least compile and import its non-GUI modules."""
-    r = subprocess.run([sys.executable, "-I", "-m", "compileall", "-q", str(ROOT / "wallforge")], capture_output=True, timeout=60)
-    if r.returncode:
-        return False
-    r = subprocess.run([sys.executable, "-I", "-c",
-                        "import sys; sys.path.insert(0, sys.argv[1]); import wallforge.config, wallforge.paths, wallforge.updater",
-                        str(ROOT)], capture_output=True, timeout=60)
-    return r.returncode == 0
+    """Unknown revisions remain unknown, never falsely reported as up to date."""
+    latest, current = latest_commit(), current_commit()
+    return {"available": current != latest if current else None, "kind": kind(), "current": current,
+            "latest": latest, "reason": "" if current else "Installed revision is unknown or locally modified"}
 
 
 def update() -> str:
-    """Pull the new version (git checkouts only), roll back if it does not load. Returns a short summary line."""
-    if kind() != "git":
-        raise RuntimeError("Not a git checkout: update it with your package manager")
-    if _git("status", "--porcelain", "--untracked-files=no"):
-        raise RuntimeError("Local changes in the WallForge folder; not touching them")
-    old = _git("rev-parse", "HEAD")
-    _git("pull", "--ff-only", timeout=120)
-    if not _healthy():
-        _git("reset", "--hard", old)
-        raise RuntimeError("The new version did not load, kept the old one")
-    _rebuild_render(old)
-    return _git("log", "-1", "--format=%h %s")
-
-
-def _rebuild_render(old: str) -> None:
-    """If the native renderer was built and its sources changed, rebuild it (best effort, keeps the old binary on failure)."""
-    import shutil
-    crate = ROOT / "render"
-    if not (crate / "target/release/wallforge-render").is_file() or not shutil.which("cargo"):
-        return
-    try:
-        if not _git("diff", "--name-only", old, "HEAD", "--", "render"):
-            return
-        subprocess.run(["cargo", "build", "--release", "-q"], cwd=str(crate), capture_output=True, timeout=900)
-    except Exception:
-        pass
+    """Build outside the installation, verify ancestry, and activate a complete candidate."""
+    install_kind = kind()
+    if install_kind not in {"git", "managed"}:
+        raise RuntimeError("Not an updatable source installation: use the installer or your package manager")
+    current = current_commit()
+    if not current:
+        raise RuntimeError("Local changes or unknown revision; use the explicit installer, which retains a complete backup")
+    if install_kind == "git" and _git("branch", "--show-current") != "main":
+        raise RuntimeError("Development branch: automatic replacement is disabled; use the explicit installer")
+    expected = deploy.installation_state(ROOT)
+    record = deploy.metadata(ROOT)
+    mode = "web-only" if record and record["renderer"].get("mode") == "web-only" else "build"
+    with tempfile.TemporaryDirectory(prefix="wallforge-update-") as tmp:
+        source = Path(tmp) / "src"
+        # Full history is intentional: a shallow clone cannot prove that a local
+        # development commit is an ancestor of the requested upstream revision.
+        _git("clone", "--quiet", "--single-branch", "--branch", "main", "--", REPO, str(source), cwd="/", timeout=180)
+        latest = _git("rev-parse", "HEAD", cwd=source)
+        if latest == current:
+            return "already up to date"
+        try:
+            _git("merge-base", "--is-ancestor", current, latest, cwd=source)
+        except RuntimeError as error:
+            raise RuntimeError("Installed history is not an ancestor of upstream main; local work was not replaced") from error
+        result = deploy.install(source, ROOT, mode=mode, expected=expected)
+    return f"{latest[:12]}; restart required; backup: {result['backup']}"
 
 
 def restart() -> None:
     """Replace this process with a fresh WallForge (same arguments)."""
-    import os
+    os.chdir(ROOT)  # the old working directory moved into the retained backup
     os.execv(sys.executable, [sys.executable, *sys.orig_argv[1:]])
 
 
@@ -101,21 +110,27 @@ BUILD_ERROR = ""  # last line of the renderer build's error output, for the UI
 
 
 def ensure_render() -> bool:
-    """Git checkout without a built renderer: build it once in the background (needs cargo). True if now available."""
-    import shutil
+    """Build in development checkouts only; managed releases are never repaired in place."""
+    global BUILD_ERROR
+    record = deploy.metadata(ROOT)
+    if record:
+        if record["renderer"].get("mode") == "web-only":
+            BUILD_ERROR = "Web-only installation; rerun install.sh to add the native renderer"
+            return False
+        binary = ROOT / deploy.RENDERER
+        if binary.is_file() and deploy.digest(binary) == record["renderer"].get("binary_sha256"):
+            return True
+        BUILD_ERROR = "Managed renderer is missing or modified; reinstall a validated candidate"
+        return False
     crate = ROOT / "render"
     if (crate / "target/release/wallforge-render").is_file():
         return True
     if not (crate / "Cargo.toml").is_file() or not shutil.which("cargo"):
         return False
-    global BUILD_ERROR
     try:
-        r = subprocess.run(["cargo", "build", "--release", "-q"], cwd=str(crate), capture_output=True, text=True, timeout=1200)
-        if r.returncode:
-            lines = [l.strip() for l in (r.stderr or "").splitlines() if l.strip()]
-            err = next((l for l in lines if l.startswith("error")), lines[-1] if lines else "build failed")
-            BUILD_ERROR = err[:160]
-        return r.returncode == 0
-    except Exception as e:
-        BUILD_ERROR = str(e)[:160]
+        deploy._run(["cargo", "build", "--release", "--locked", "-q"], cwd=crate, timeout=1200)
+        BUILD_ERROR = ""
+        return True
+    except (OSError, RuntimeError, subprocess.SubprocessError) as error:
+        BUILD_ERROR = str(error)[-160:]
         return False

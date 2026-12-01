@@ -1,11 +1,14 @@
 """update.sh against disposable git repositories: an update never throws away local work."""
 
+import json
 import os
 import shutil
 import subprocess
 import tempfile
 import unittest
 from pathlib import Path
+
+from deploy_fixture import compiler, make_source
 
 UPDATE = Path(__file__).resolve().parents[1] / "update.sh"
 
@@ -18,12 +21,12 @@ class UpdateTests(unittest.TestCase):
         self.root = Path(tmp.name)
         self.env = {**os.environ, "HOME": str(self.root / "home"), "GIT_CONFIG_GLOBAL": os.devnull,
                     "GIT_CONFIG_NOSYSTEM": "1", "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@example.invalid",
-                    "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@example.invalid", "GIT_TERMINAL_PROMPT": "0"}
+                    "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@example.invalid", "GIT_TERMINAL_PROMPT": "0",
+                    "PATH": compiler(self.root / "tools"), "XDG_CONFIG_HOME": str(self.root / "config"),
+                    "XDG_DATA_HOME": str(self.root / "data"), "XDG_BIN_HOME": str(self.root / "bin")}
         self.upstream = self.root / "upstream"
         self.git("init", "-q", "-b", "main", str(self.upstream))
-        # install.sh is stubbed: update.sh execs it, and that is all these tests need from it
-        (self.upstream / "install.sh").write_text('echo "installed from $(cd "$(dirname "$0")" && pwd)"\n')
-        (self.upstream / "app.txt").write_text("v1\n")
+        make_source(self.upstream)
         self.commit(self.upstream, "v1")
         self.dest = self.root / "opt" / "wallforge"
         self.dest.parent.mkdir()
@@ -37,7 +40,7 @@ class UpdateTests(unittest.TestCase):
         self.git("commit", "-qm", msg, cwd=repo)
 
     def release(self, text="v2\n"):
-        (self.upstream / "app.txt").write_text(text)
+        (self.upstream / "wallforge/release.txt").write_text(text)
         self.commit(self.upstream, text.strip())
 
     def update(self):
@@ -47,22 +50,23 @@ class UpdateTests(unittest.TestCase):
     def backups(self):
         return sorted(p for p in self.dest.parent.iterdir() if p.name.startswith("wallforge.backup-"))
 
-    def test_clean_install_fast_forwards(self):
+    def test_clean_install_is_staged_and_previous_tree_is_retained(self):
         self.release()
         r = self.update()
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertEqual((self.dest / "app.txt").read_text(), "v2\n")
-        self.assertIn(f"installed from {self.dest}", r.stdout)
-        self.assertEqual(self.backups(), [])
+        self.assertEqual((self.dest / "wallforge/release.txt").read_text(), "v2\n")
+        self.assertIn(f"Activated complete installation: {self.dest}", r.stdout)
+        [backup] = self.backups()
+        self.assertEqual((backup / "wallforge/release.txt").read_text(), "v1\n")
 
     def test_local_edit_is_kept_in_a_backup(self):
-        (self.dest / "app.txt").write_text("my fix\n")
+        (self.dest / "wallforge/release.txt").write_text("my fix\n")
         self.release()
         r = self.update()
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertEqual((self.dest / "app.txt").read_text(), "v2\n")
+        self.assertEqual((self.dest / "wallforge/release.txt").read_text(), "v2\n")
         [backup] = self.backups()
-        self.assertEqual((backup / "app.txt").read_text(), "my fix\n")
+        self.assertEqual((backup / "wallforge/release.txt").read_text(), "my fix\n")
         self.assertIn(str(backup), r.stdout)
 
     def test_local_commit_is_kept_in_a_backup(self):
@@ -79,7 +83,8 @@ class UpdateTests(unittest.TestCase):
         self.git("commit", "-q", "--amend", "-m", "v1 rewritten", cwd=self.upstream)  # e.g. a force-push
         r = self.update()
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertEqual(self.git("log", "-1", "--format=%s", cwd=self.dest).strip(), "v1 rewritten")
+        metadata = json.loads((self.dest / ".wallforge-install.json").read_text())
+        self.assertEqual(metadata["source"]["commit"], self.git("rev-parse", "HEAD", cwd=self.upstream).strip())
         # The old commit is no longer upstream, so it cannot be proven safe: the copy is kept rather than guessed about.
         [backup] = self.backups()
         self.assertEqual(self.git("log", "-1", "--format=%s", cwd=backup).strip(), "v1")
@@ -142,16 +147,16 @@ class UpdateTests(unittest.TestCase):
         for flag in ("--assume-unchanged", "--skip-worktree"):
             with self.subTest(flag=flag):
                 self.setUp()
-                (self.dest / "app.txt").write_text("hidden edit\n")
-                self.git("update-index", flag, "app.txt", cwd=self.dest)
+                (self.dest / "wallforge/release.txt").write_text("hidden edit\n")
+                self.git("update-index", flag, "wallforge/release.txt", cwd=self.dest)
                 self.assertEqual(self.git("status", "--porcelain", cwd=self.dest), "")  # status cannot see it
                 self.block_fast_forward()
                 self.assertEqual(self.update().returncode, 0)
                 [backup] = self.backups()
-                self.assertEqual((backup / "app.txt").read_text(), "hidden edit\n")
+                self.assertEqual((backup / "wallforge/release.txt").read_text(), "hidden edit\n")
 
     def test_stash_is_kept(self):
-        (self.dest / "app.txt").write_text("stashed\n")
+        (self.dest / "wallforge/release.txt").write_text("stashed\n")
         self.git("stash", "-q", cwd=self.dest)
         self.block_fast_forward()
         r = self.update()
@@ -169,27 +174,27 @@ class UpdateTests(unittest.TestCase):
         self.assertTrue((backup / "mine.txt").is_file())
 
     def test_prefix_with_trailing_slash(self):
-        (self.dest / "app.txt").write_text("my fix\n")
+        (self.dest / "wallforge/release.txt").write_text("my fix\n")
         self.release()
         env = {**self.env, "WALLFORGE_REPO": self.upstream.as_uri(), "WALLFORGE_PREFIX": f"{self.dest}/"}
         r = subprocess.run(["bash", str(UPDATE)], env=env, capture_output=True, text=True, timeout=60)
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertEqual((self.dest / "app.txt").read_text(), "v2\n")
+        self.assertEqual((self.dest / "wallforge/release.txt").read_text(), "v2\n")
         self.assertEqual(len(self.backups()), 1)
 
     def test_two_fallbacks_in_the_same_second_get_separate_backups(self):
         for text in ("first\n", "second\n"):
-            (self.dest / "app.txt").write_text(text)
+            (self.dest / "wallforge/release.txt").write_text(text)
             self.release(f"{text.strip()} release\n")
             self.assertEqual(self.update().returncode, 0)
-        self.assertEqual(sorted((b / "app.txt").read_text() for b in self.backups()), ["first\n", "second\n"])
+        self.assertEqual(sorted((b / "wallforge/release.txt").read_text() for b in self.backups()), ["first\n", "second\n"])
 
     def test_unreachable_upstream_leaves_the_install_alone(self):
-        (self.dest / "app.txt").write_text("my fix\n")
+        (self.dest / "wallforge/release.txt").write_text("my fix\n")
         env = {**self.env, "WALLFORGE_REPO": (self.root / "missing").as_uri(), "WALLFORGE_PREFIX": str(self.dest)}
         r = subprocess.run(["bash", str(UPDATE)], env=env, capture_output=True, text=True, timeout=60)
         self.assertNotEqual(r.returncode, 0)
-        self.assertEqual((self.dest / "app.txt").read_text(), "my fix\n")
+        self.assertEqual((self.dest / "wallforge/release.txt").read_text(), "my fix\n")
         self.assertEqual(self.backups(), [])
 
 

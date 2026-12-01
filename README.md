@@ -202,20 +202,23 @@ registrations from time to time); build it with `makepkg -si` from that folder i
 ```bash
 # Arch / CachyOS
 sudo pacman -S python-gobject gtk4 libadwaita python-pillow python-aiohttp ffmpeg libva rust clang \
-               webkitgtk-6.0 gtk4-layer-shell rsync
+               webkitgtk-6.0 gtk4-layer-shell
 git clone https://github.com/pablogonz12/WallForge
 cd WallForge
-./install.sh        # builds the renderer (about a minute), adds a menu entry and icon
-./wallforge.sh
+./install.sh        # builds and validates a candidate, then activates it
+"$HOME/.local/bin/wallforge"
 ```
 
-`install.sh` installs into `~/.local/opt/wallforge`, adds a `wallforge` command, the menu entry and the login
-service, and builds the renderer. It uses `rsync` to copy files from the checkout into the install directory.
-The checkout stays the source of truth, so updates keep working.
+`install.sh` builds a separate candidate, checks Python imports and a generated renderer scene, and activates the
+complete app/renderer pair at `~/.local/opt/wallforge`. The development checkout is not changed. Existing installs
+are kept as sibling `wallforge.backup-*` directories, including all Git history and local files. The installer adds
+the launcher, menu entry, icons and extension after activation. The app reconciles login entries according to the
+*Restore at login* setting. Python 3.11+ and Linux atomic directory-exchange support are required; `rsync` is not.
+See [installation transactions](docs/installation-transactions.md) for recovery, rollback and limits.
 
 ### Update
 
-One line, from anywhere; it updates the installed copy, rebuilds the renderer and restarts a running session:
+One line, from anywhere; it downloads a separate source, builds and validates it, then activates the complete installation:
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/pablogonz12/WallForge/main/update.sh | bash
@@ -224,17 +227,24 @@ curl -fsSL https://raw.githubusercontent.com/pablogonz12/WallForge/main/update.s
 Or, from a checkout you keep:
 
 ```bash
-git pull && ./install.sh --from-git
+./install.sh --from-git
 ```
 
-`install.sh --no-build` skips the renderer build and keeps the installed binary.
+Running processes are deliberately **not** restarted by the installer. Restart the app and session daemon before
+using `wallforge --reload` to replace already-running renderers. This separates on-disk activation from live rollout.
+
+`install.sh --no-build` is permitted only when an installed renderer's source fingerprint and binary checksum match
+its recorded metadata and the candidate renderer source. An unknown legacy binary must be rebuilt. `--web-only`
+explicitly omits the native renderer. `--rollback /path/to/wallforge.backup-...` validates and restores a retained
+installation; `--recover` undoes an interrupted activation. Neither command changes wallpaper settings or restarts
+running processes. These staged-update commands refuse source revisions that predate the new deployment helper.
 
 On other distributions, install the same pieces from your package manager:
 
 | Distribution | Packages |
 |---|---|
-| Fedora | `python3-gobject gtk4 libadwaita python3-pillow python3-aiohttp ffmpeg-free rust cargo clang libva-devel mesa-libEGL webkitgtk6.0 gtk4-layer-shell rsync` |
-| Debian 13+ / recent Ubuntu | `python3-gi gir1.2-gtk-4.0 gir1.2-adw-1 python3-pil python3-aiohttp ffmpeg cargo clang libva-dev libegl1 rsync`, plus `libgtk4-layer-shell0 gir1.2-gtk4layershell-1.0` for web wallpapers |
+| Fedora | `python3-gobject gtk4 libadwaita python3-pillow python3-aiohttp ffmpeg-free rust cargo clang libva-devel mesa-libEGL webkitgtk6.0 gtk4-layer-shell` |
+| Debian 13+ / recent Ubuntu | `python3-gi gir1.2-gtk-4.0 gir1.2-adw-1 python3-pil python3-aiohttp ffmpeg cargo clang libva-dev libegl1`, plus `libgtk4-layer-shell0 gir1.2-gtk4layershell-1.0` for web wallpapers |
 
 Names drift between releases and only the Arch list is exercised in CI, so run `wallforge --doctor` afterwards: it
 names whichever piece is missing instead of making you guess.
@@ -329,10 +339,11 @@ The renderer and the web player can also be run on their own; see [`render/READM
 
 ## Updates
 
-WallForge checks GitHub at start and every few hours (switch it off in Settings > Updates). A git clone updates
-itself: it pulls the new version in the background (`git pull --ff-only`), checks that it loads, rolls back if it
-does not, then offers "Restart now". Local edits in the folder are never overwritten. A package install only tells
-you and leaves the update to your package manager.
+WallForge checks GitHub at start and every few hours (switch it off in Settings > Updates). Managed source
+installations and clean legacy `main` checkouts update through the same staging and validation path as the installer,
+not an in-place Git pull. Modified or divergent sources and development branches are not automatically replaced.
+An unknown installed revision is reported as unknown, not as up to date. After activation, restart the application
+and session daemon, then reload wallpapers. Package installations remain the package manager's responsibility.
 
 ## FAQ
 

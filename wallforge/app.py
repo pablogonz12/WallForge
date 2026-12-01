@@ -185,7 +185,7 @@ class Window(Adw.ApplicationWindow):
             if time.time() - self.cfg.data["last_update_check"] > 6 * 3600:
                 GLib.timeout_add_seconds(5, lambda: (self.check_update(quiet=True), False)[1])
             GLib.timeout_add_seconds(6 * 3600, self._periodic_update)
-        self._building = not paths.find_render() and bool(shutil.which("cargo"))
+        self._building = not paths.find_render() and bool(shutil.which("cargo")) and updater.kind() == "git"
 
         def build():
             updater.ensure_render()
@@ -687,14 +687,18 @@ class Window(Adw.ApplicationWindow):
             return False
         self.cfg.data["last_update_check"] = time.time()
         self.cfg.save()
+        if res["available"] is None:
+            if not quiet:
+                self.toasts.add_toast(Adw.Toast(title="Installed revision is unknown or locally modified; no automatic update"))
+            return False
         if not res["available"]:
             if not quiet:
                 self.toasts.add_toast(Adw.Toast(title="WallForge is up to date"))
             return False
-        if res["kind"] == "git" and self.cfg.data["auto_update"]:
+        if res["kind"] in ("git", "managed") and self.cfg.data["auto_update"]:
             self._do_update(auto=True)
             return False
-        if res["kind"] == "git":
+        if res["kind"] in ("git", "managed"):
             t = Adw.Toast(title="A WallForge update is available", button_label="Update", timeout=0)
             t.connect("button-clicked", lambda _t: self._do_update())
         else:
@@ -721,7 +725,8 @@ class Window(Adw.ApplicationWindow):
             if not auto or "did not load" in err:
                 self.toasts.add_toast(Adw.Toast(title=err[:100], timeout=8))
             return False
-        t = Adw.Toast(title=f"WallForge updated ({msg[:50]})", button_label="Restart now", timeout=0)
+        t = Adw.Toast(title=f"Update installed ({msg[:12]}). Restart the app and session daemon.",
+                      button_label="Restart app", timeout=0)
         t.connect("button-clicked", lambda _t: updater.restart())
         self.toasts.add_toast(t)
         return False
