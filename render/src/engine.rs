@@ -404,6 +404,8 @@ mod bloom_gl_tests {
             assert!(constrained.notes.iter().any(|n| n.contains("disabling bloom and retrying")));
             constrained.set_screen((32, 32));
             assert!(constrained.scene_rt.is_some() && constrained.main_rt.is_none());
+            assert!(constrained.bloom_low.is_some() && constrained.bloom_ping.is_some(),
+                    "recovering from presentation FBO failure must restore bloom buffers");
             constrained.draw().unwrap();
             drop(constrained);
 
@@ -582,6 +584,7 @@ impl Engine {
             if let Some(rt) = self.main_rt.take() { rt.free(); }
             self.bloom_suspended = false;
             self.allocate_scene_target();
+            self.allocate_bloom_targets();
         }
     }
 
@@ -674,9 +677,15 @@ impl Engine {
     }
 
     fn allocate_scene_target(&mut self) {
-        let mut rt = Target::with_format(self.out.0.max(1), self.out.1.max(1), self.scene.hdr);
+        // A half-float source needs the final SDR tone-map shader. If its
+        // program failed to compile, use the normal LDR source instead.
+        let want_hdr = self.scene.hdr && self.bloom_prog != 0;
+        if self.scene.hdr && !want_hdr {
+            self.note("note: HDR tonemap unavailable; rendering with an LDR target".into());
+        }
+        let mut rt = Target::with_format(self.out.0.max(1), self.out.1.max(1), want_hdr);
         self.hdr_active = false;
-        if self.scene.hdr && !rt.complete() {
+        if want_hdr && !rt.complete() {
             // A rejected half-float color attachment must not prevent the
             // wallpaper from rendering. Explicitly record the fidelity loss.
             rt.free();
