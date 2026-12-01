@@ -481,7 +481,7 @@ unsafe fn verify_scene_resource_lifetime() {
             material.1 = serde_json::json!({"passes":[{"shader":"effects/wftest","textures":[null,"sq","absent"]}]}).to_string().into_bytes();
         }
         let pkg = crate::pkg::Pkg::parse(crate::pkg::build(&files)).unwrap();
-        let vfs = Vfs { pkg: Some(pkg), dir: std::path::PathBuf::new(), assets: None };
+        let vfs = Vfs { pkg: Some(pkg.into()), dir: std::path::PathBuf::new(), assets: None };
         let scene = scene::parse(&vfs.read_json("scene.json").unwrap(), &scene::Props::default()).unwrap();
         Engine::new(vfs, scene, (64, 64), Scaling::Fit).unwrap()
     };

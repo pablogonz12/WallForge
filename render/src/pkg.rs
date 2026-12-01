@@ -166,39 +166,23 @@ impl Vfs {
         if let Some(a) = &self.assets { if let Some(d) = Self::from_disk(a, name) { return Some(d); } }
         None
     }
-    /// Read at most `limit` bytes, preserving package/directory/assets precedence.
+    /// Audio helper reads exactly the same trusted regular files as the renderer.
+    /// Bound memory before allocation and never follow a symlink in either root.
     pub fn read_bounded(&self, name: &str, limit: usize) -> Result<Vec<u8>, String> {
-        use std::io::Read;
-        use std::os::unix::fs::OpenOptionsExt;
-        if let Some(data) = self.pkg.as_ref().and_then(|p| p.get(name)) {
+        if let Some(data) = self.pkg.as_ref().and_then(|pkg| pkg.get(name)) {
             return if data.len() > limit { Err("sound byte budget exceeded".into()) } else { Ok(data.to_vec()) };
         }
-        let rel = name.replace('\\', "/");
-        let rel = rel.trim_start_matches('/');
-        if rel.split('/').any(|c| c == "..") { return Err("invalid path".into()); }
         for root in std::iter::once(&self.dir).chain(self.assets.iter()) {
-            let direct = root.join(rel);
-            let path = if direct.exists() { Some(direct) } else {
-                let mut cur = root.clone();
-                let mut found = true;
-                for comp in rel.split('/') {
-                    let entry = std::fs::read_dir(&cur).ok().and_then(|it| it.flatten().find(|e| e.file_name().to_string_lossy().to_lowercase() == comp.to_lowercase()));
-                    if let Some(entry) = entry { cur = entry.path(); } else { found = false; break; }
+            if let Some(mut file) = Self::disk_file(root, name) {
+                if file.metadata().map_err(|e| e.to_string())?.len() > limit as u64 {
+                    return Err("sound byte budget exceeded".into());
                 }
-                found.then_some(cur)
-            };
-            if let Some(path) = path {
-                let metadata = std::fs::metadata(&path).map_err(|e| e.to_string())?;
-                if !metadata.is_file() { return Err("not a regular file".into()); }
-                if metadata.len() > limit as u64 { return Err("sound byte budget exceeded".into()); }
-                let file = std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NONBLOCK).open(path).map_err(|e| e.to_string())?;
-                if !file.metadata().map_err(|e| e.to_string())?.is_file() { return Err("not a regular file".into()); }
-                let mut data = Vec::new();
-                file.take(limit as u64 + 1).read_to_end(&mut data).map_err(|e| e.to_string())?;
-                return if data.len() > limit { Err("sound byte budget exceeded".into()) } else { Ok(data) };
+                let mut bytes = Vec::new();
+                file.take(limit as u64 + 1).read_to_end(&mut bytes).map_err(|e| e.to_string())?;
+                return if bytes.len() > limit { Err("sound byte budget exceeded".into()) } else { Ok(bytes) };
             }
         }
-        Err("file not found".into())
+        Err("sound file not found or not a regular contained file".into())
     }
     pub fn read_str(&self, name: &str) -> Option<String> { self.read(name).map(|d| String::from_utf8_lossy(&d).into_owned()) }
     pub fn read_json(&self, name: &str) -> Option<serde_json::Value> {
@@ -273,6 +257,12 @@ mod tests {
         }
         assert!(vfs.read("Materials/internal.txt").is_none(),
                 "even internal symlinks are rejected to avoid races");
+        for name in ["Materials/direct.txt", "materials/DIRECT.txt", "Materials/Linked/secret.txt",
+                     "materials/linked/SECRET.TXT", "Materials/internal.txt", "../outside/secret.txt"] {
+            assert!(vfs.read_bounded(name, 1024).is_err(), "audio lookup followed link: {name}");
+        }
+        assert_eq!(vfs.read_bounded("materials/GOOD.txt", 4).unwrap(), b"good");
+        assert!(vfs.read_bounded("materials/GOOD.txt", 3).is_err());
         // A configured root may itself be a symlink (Steam library location).
         let alias = root.join("location");
         symlink(&content, &alias).unwrap();
@@ -306,6 +296,8 @@ mod tests {
         symlink(&archive, root.join("scene/scene.pkg")).unwrap();
         let vfs = Vfs::open(&root.join("scene"), Some(root.join("assets"))).unwrap();
         assert!(vfs.pkg.is_none(), "a symlinked archive must not be followed");
+        assert!(Vfs::open_audio(&root.join("scene"), Some(root.join("assets")), 1024).unwrap().pkg.is_none(),
+                "the audio helper must not follow a symlinked scene package");
         let fifo = root.join("scene/gifscene.pkg");
         let c = CString::new(std::os::unix::ffi::OsStrExt::as_bytes(fifo.as_os_str())).unwrap();
         assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);

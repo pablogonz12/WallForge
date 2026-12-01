@@ -452,7 +452,7 @@ mod tests {
     fn copy_pass_is_complete_without_a_material_or_shader() {
         let files = [("effects/copy.json", br#"{"passes":[{}]}"#.to_vec())];
         let pkg = crate::pkg::Pkg::parse(crate::pkg::build(&files)).unwrap();
-        let vfs = crate::pkg::Vfs { pkg: Some(pkg), dir: std::path::PathBuf::new(), assets: None };
+        let vfs = crate::pkg::Vfs { pkg: Some(pkg.into()), dir: std::path::PathBuf::new(), assets: None };
         let sc = parse(&json!({"general":{"orthogonalprojection":{"width":64,"height":64}},
             "objects":[{"name":"group","effects":[{"file":"effects/copy.json"}]}]}), &Props::default()).unwrap();
         let r = report(&vfs, &sc);
@@ -468,7 +468,7 @@ mod tests {
             ("materials/p.json", br#"{"passes":[{"shader":"solid"}]}"#.to_vec()),
         ];
         let pkg = crate::pkg::Pkg::parse(crate::pkg::build(&files)).unwrap();
-        let vfs = crate::pkg::Vfs { pkg: Some(pkg), dir: std::path::PathBuf::new(), assets: None };
+        let vfs = crate::pkg::Vfs { pkg: Some(pkg.into()), dir: std::path::PathBuf::new(), assets: None };
         let mut sc = parse(&json!({"general":{"orthogonalprojection":{"width":64,"height":64}},
             "objects":[{"name":"particle","particle":"particles/p.json"}]}), &Props::default()).unwrap();
         let r = report(&vfs, &sc);
