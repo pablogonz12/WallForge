@@ -9,6 +9,9 @@ use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::thread::JoinHandle;
 
 const MAX_VOICES: usize = 32;
+const MAX_RANDOM_FILES: usize = 8;
+const SAMPLE_RATE: u64 = 48_000;
+const MAX_RANDOM_DELAY_SECS: f32 = 600.0;
 const MAX_COMPRESSED: usize = 16 * 1024 * 1024;
 const MAX_SAMPLES: usize = 60 * 48000 * 2;
 const TOTAL_COMPRESSED: usize = 32 * 1024 * 1024;
@@ -22,7 +25,15 @@ const AUDIO_STREAMING: u8 = 2;
 const AUDIO_FINISHED: u8 = 3;
 const AUDIO_FAILED: u8 = 4;
 
-pub struct SoundPlan(Vec<(String, f32, Mode)>);
+pub struct SoundPlan(Vec<PlannedSound>);
+
+struct PlannedSound {
+    files: Vec<String>,
+    gain: f32,
+    mode: Mode,
+    min_time: f32,
+    max_time: f32,
+}
 
 pub fn prepare(scene: &crate::scene::Scene) -> Option<SoundPlan> {
     let silent = scene.objects.iter().filter(|o| matches!(&o.kind, crate::scene::Kind::Sound(s) if s.start_silent)).count();
@@ -32,13 +43,29 @@ pub fn prepare(scene: &crate::scene::Scene) -> Option<SoundPlan> {
     for object in &scene.objects {
         let crate::scene::Kind::Sound(sound) = &object.kind else { continue };
         if sound.start_silent { continue; }
-        let mode = match sound.playback_mode.as_str() { "loop" => Mode::Loop, "single" => Mode::Single, _ => { unsupported += 1; continue } };
-        if sound.files.len() > 1 { unsupported += 1; continue; }
+        let mode = match sound.playback_mode.as_str() {
+            "loop" => Mode::Loop, "single" => Mode::Single, "random" => Mode::Random,
+            _ => { unsupported += 1; continue }
+        };
         let Some(path) = sound.files.first() else { continue };
         if voices.len() >= MAX_VOICES { eprintln!("wallforge-render: note: skipped sound {path}: voice limit reached"); continue; }
-        voices.push((path.clone(), sound.volume, mode));
+        if mode != Mode::Random && sound.files.len() > 1 {
+            unsupported += 1;
+            continue; // do not guess which file a multi-file single/loop layer should play
+        }
+        if mode == Mode::Random && sound.files.len() > MAX_RANDOM_FILES {
+            eprintln!("wallforge-render: note: random sound {} has >{} alternatives; limiting playlist",
+                      object.name, MAX_RANDOM_FILES);
+        }
+        voices.push(PlannedSound {
+            files: sound.files.iter().take(MAX_RANDOM_FILES).cloned().collect(),
+            gain: sound.volume,
+            mode,
+            min_time: sound.min_time.clamp(0.0, MAX_RANDOM_DELAY_SECS),
+            max_time: sound.max_time.clamp(sound.min_time.clamp(0.0, MAX_RANDOM_DELAY_SECS), MAX_RANDOM_DELAY_SECS),
+        });
     }
-    if unsupported > 0 { eprintln!("wallforge-render: note: {unsupported} random or multi-file sound objects are unsupported"); }
+    if unsupported > 0 { eprintln!("wallforge-render: note: {unsupported} unsupported sound modes or nonrandom multi-file layers"); }
     if voices.is_empty() { None } else { Some(SoundPlan(voices)) }
 }
 
@@ -107,16 +134,28 @@ impl Player {
             let mut cache: std::collections::HashMap<String, Option<Arc<[i16]>>> = std::collections::HashMap::new();
             let mut compressed = 0usize;
             let mut samples = 0usize;
-            for (path, gain, mode) in plan.0 {
+            for sound in plan.0 {
                 if s.load(Ordering::SeqCst) { return; }
-                let decoded = cache.entry(path.clone()).or_insert_with(|| match vfs.read_bounded(&path, MAX_COMPRESSED.min(TOTAL_COMPRESSED - compressed)).and_then(|bytes| {
-                    compressed += bytes.len();
-                    decode_limited(&bytes, (TOTAL_PCM_SAMPLES - samples).min(MAX_SAMPLES), &s)
-                }) {
-                    Ok(pcm) => { samples += pcm.len(); Some(pcm) },
-                    Err(e) => { eprintln!("wallforge-render: note: skipped sound {path}: {e}"); None }
-                });
-                if let Some(pcm) = decoded { mixer.add(pcm.clone(), gain, mode); }
+                let mut decoded = Vec::new();
+                for path in sound.files {
+                    if s.load(Ordering::SeqCst) { return; }
+                    let pcm = cache.entry(path.clone()).or_insert_with(|| match vfs.read_bounded(&path, MAX_COMPRESSED.min(TOTAL_COMPRESSED - compressed)).and_then(|bytes| {
+                        compressed += bytes.len();
+                        decode_limited(&bytes, (TOTAL_PCM_SAMPLES - samples).min(MAX_SAMPLES), &s)
+                    }) {
+                        Ok(pcm) => { samples += pcm.len(); Some(pcm) },
+                        Err(e) => { eprintln!("wallforge-render: note: skipped sound {path}: {e}"); None }
+                    });
+                    if let Some(pcm) = pcm { decoded.push(pcm.clone()); }
+                }
+                if decoded.is_empty() { continue; }
+                if sound.mode == Mode::Random {
+                    let min_frames = (sound.min_time * SAMPLE_RATE as f32).round() as u64;
+                    let max_frames = (sound.max_time * SAMPLE_RATE as f32).round() as u64;
+                    mixer.add_random(decoded, sound.gain, min_frames, max_frames);
+                } else {
+                    mixer.add(decoded.remove(0), sound.gain, sound.mode);
+                }
             }
             if s.load(Ordering::SeqCst) { return; }
             if mixer.voices.is_empty() {
@@ -362,13 +401,45 @@ fn append_pcm(pcm: &mut Vec<i16>, frame: &ff::frame::Audio, limit: usize) -> Res
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Mode { Single, Loop }
+enum Mode { Single, Loop, Random }
 
 struct Voice {
     pcm: Arc<[i16]>,
     position: usize,
     gain: f32,
     mode: Mode,
+    random: Option<RandomState>,
+}
+
+/// A bounded, predecoded set of random sound choices. One item is active at
+/// a time; intervals are measured in *played* stereo frames, not wall time,
+/// so hidden/preloaded/paused scenes do not consume the delay.
+struct RandomState {
+    options: Vec<Arc<[i16]>>,
+    gap_min: u64,
+    gap_max: u64,
+    rng: u64,
+    awaiting_next: bool,
+    next_frame: u64,
+}
+impl RandomState {
+    fn next(&mut self) -> u64 {
+        // Xorshift64: reproducible with a fixed seed, no additional dependency.
+        let mut x = self.rng.max(1);
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        self.rng = x;
+        x
+    }
+    fn next_gap(&mut self) -> u64 {
+        self.gap_min + (self.next() % (self.gap_max - self.gap_min + 1))
+    }
+    fn choose(&mut self) -> Arc<[i16]> {
+        let count = self.options.len() as u64;
+        let index = (self.next() % count) as usize;
+        self.options[index].clone()
+    }
 }
 
 trait PcmSink {
@@ -400,17 +471,37 @@ pub struct Mixer {
     paused_total: u64,
     accum: Vec<f32>,
     output: Vec<i16>,
+    frames_written: u64,
 }
 
 impl Mixer {
     fn new() -> Self {
         Self { voices: Vec::new(), paused: true, paused_at: None, paused_total: 0,
-               accum: Vec::new(), output: Vec::new() }
+               accum: Vec::new(), output: Vec::new(), frames_written: 0 }
     }
 
     fn add(&mut self, pcm: Arc<[i16]>, gain: f32, mode: Mode) -> bool {
-        if self.voices.len() >= MAX_VOICES || pcm.is_empty() || pcm.len() % 2 != 0 || !gain.is_finite() { return false; }
-        self.voices.push(Voice { pcm, position: 0, gain: gain.clamp(0.0, 1.0), mode });
+        if mode == Mode::Random || self.voices.len() >= MAX_VOICES || pcm.is_empty()
+            || pcm.len() % 2 != 0 || !gain.is_finite() { return false; }
+        self.voices.push(Voice { pcm, position: 0, gain: gain.clamp(0.0, 1.0), mode, random: None });
+        true
+    }
+
+    fn add_random(&mut self, mut options: Vec<Arc<[i16]>>, gain: f32, min: u64, max: u64) -> bool {
+        if self.voices.len() >= MAX_VOICES || options.is_empty() || options.len() > MAX_RANDOM_FILES
+            || options.iter().any(|pcm| pcm.is_empty() || pcm.len() % 2 != 0)
+            || !gain.is_finite() || min > max || max > (MAX_RANDOM_DELAY_SECS as u64 * SAMPLE_RATE) {
+            return false;
+        }
+        let clock = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH).map_or(1, |d| d.as_nanos() as u64).max(1);
+        let mut random = RandomState { options, gap_min: min, gap_max: max,
+            rng: clock ^ (self.voices.len() as u64 + 1), awaiting_next: false, next_frame: 0 };
+        let first = random.choose();
+        self.voices.push(Voice {
+            pcm: first, position: 0, gain: gain.clamp(0.0, 1.0), mode: Mode::Random,
+            random: Some(random),
+        });
         true
     }
 
@@ -437,17 +528,36 @@ impl Mixer {
         let gain = if master_gain.is_finite() { master_gain.clamp(0.0, 1.0) } else { 0.0 };
         self.accum.resize(frames * 2, 0.0);
         self.accum.fill(0.0);
+        let first_frame = self.frames_written;
         for voice in &mut self.voices {
-            for sample in &mut self.accum {
+            for (i, pair) in self.accum.chunks_exact_mut(2).enumerate() {
                 if voice.position == voice.pcm.len() {
-                    if voice.mode == Mode::Single { break; }
-                    voice.position = 0;
+                    match voice.mode {
+                        Mode::Single => break,
+                        Mode::Loop => voice.position = 0,
+                        Mode::Random => {
+                            let random = voice.random.as_mut().expect("random voice has scheduler");
+                            if !random.awaiting_next {
+                                random.next_frame = first_frame.saturating_add(i as u64)
+                                    .saturating_add(random.next_gap());
+                                random.awaiting_next = true;
+                            }
+                            if first_frame.saturating_add(i as u64) < random.next_frame {
+                                continue;
+                            }
+                            voice.pcm = random.choose();
+                            voice.position = 0;
+                            random.awaiting_next = false;
+                        }
+                    }
                 }
-                *sample += voice.pcm[voice.position] as f32 * voice.gain * gain;
-                voice.position += 1;
+                pair[0] += voice.pcm[voice.position] as f32 * voice.gain * gain;
+                pair[1] += voice.pcm[voice.position + 1] as f32 * voice.gain * gain;
+                voice.position += 2;
             }
         }
-        self.voices.retain(|v| v.mode == Mode::Loop || v.position < v.pcm.len());
+        self.frames_written = self.frames_written.saturating_add(frames as u64);
+        self.voices.retain(|v| v.mode != Mode::Single || v.position < v.pcm.len());
         self.output.clear();
         self.output.extend(self.accum.iter().map(|v| v.round().clamp(i16::MIN as f32, i16::MAX as f32) as i16));
         sink.write(&self.output)
@@ -606,6 +716,78 @@ mod tests {
         m.render(1, 1.0, &mut sink).unwrap();
         assert_eq!(sink.flushes, 1);
         assert_eq!(sink.writes, [vec![100, 200], vec![300, 400]]);
+    }
+
+    #[test]
+    fn prepares_bounded_random_sound_with_multiple_files() {
+        let scene = crate::scene::parse(&serde_json::json!({
+            "general":{"orthogonalprojection":{"width":64,"height":64}},
+            "objects":[
+                {"id":1,"name":"random-audio","sound":["a.wav","b.wav","c.wav"],
+                 "playbackmode":"random","mintime":0.25,"maxtime":0.75,
+                 "volume":0.6},
+                {"id":2,"sound":["z.wav"],"startsilent":true,"playbackmode":"random"}
+            ]
+        }), &crate::scene::Props::default()).unwrap();
+        let plan = prepare(&scene).unwrap();
+        assert_eq!(plan.0.len(), 1);
+        assert_eq!(plan.0[0].files, ["a.wav","b.wav","c.wav"]);
+        assert!(plan.0[0].mode == Mode::Random);
+        assert_eq!(plan.0[0].gain, 0.6);
+        assert_eq!(plan.0[0].min_time, 0.25);
+        assert_eq!(plan.0[0].max_time, 0.75);
+    }
+
+    #[test]
+    fn random_interval_is_in_played_frames_and_ignores_paused_time() {
+        let mut m=Mixer::new();
+        let mut sink=Fake::default();
+        assert!(m.add_random(vec![Arc::from([1000,-1000])], 1.0, 2, 2));
+        m.set_paused(false,0,&mut sink).unwrap();
+        m.render(1,1.0,&mut sink).unwrap(); // one frame of audio
+        m.set_paused(true,10,&mut sink).unwrap();
+        m.render(1000,1.0,&mut sink).unwrap(); // no writes, no frame advance
+        assert_eq!(m.frames_written,1);
+        m.set_paused(false,1000,&mut sink).unwrap();
+        m.render(5,1.0,&mut sink).unwrap(); // two silent frames, then sound
+        assert_eq!(sink.writes[0], [1000,-1000]);
+        assert_eq!(sink.writes[1],
+                   [0,0, 0,0, 1000,-1000, 0,0, 0,0]);
+        assert_eq!(m.frames_written,6);
+        assert_eq!(sink.flushes,1);
+        assert_eq!(m.voices.len(),1); // schedule is retained even while silent
+    }
+
+    #[test]
+    fn random_alternatives_both_play_and_delay_is_bounded() {
+        let mut r = RandomState {
+            options: vec![Arc::from([100,100]),Arc::from([200,200])],
+            gap_min:0,gap_max:8,rng:1,awaiting_next:false,next_frame:0
+        };
+        let mut gaps=std::collections::HashSet::new();
+        for _ in 0..100 { gaps.insert(r.next_gap()); }
+        assert!(gaps.len() > 2);
+        assert!(gaps.iter().all(|&x| x <= 8));
+        let mut m=Mixer::new();let mut sink=Fake::default();
+        assert!(m.add_random(vec![Arc::from([100,100]),Arc::from([200,200])],1.0,0,0));
+        m.voices[0].random.as_mut().unwrap().rng=1;
+        m.set_paused(false,0,&mut sink).unwrap();
+        m.render(100,1.0,&mut sink).unwrap();
+        let samples=&sink.writes[0];
+        assert!(samples.chunks_exact(2).any(|p| p==[100,100]));
+        assert!(samples.chunks_exact(2).any(|p| p==[200,200]));
+        assert_eq!(m.voices.len(),1);
+    }
+
+    #[test]
+    fn random_voice_rejects_empty_invalid_or_excessive_alternatives() {
+        let mut m=Mixer::new();
+        assert!(!m.add_random(Vec::new(),1.0,0,10));
+        assert!(!m.add_random(vec![Arc::from([1])],1.0,0,10));
+        assert!(!m.add_random(vec![Arc::from([1,2])],1.0,8,7));
+        assert!(!m.add_random(vec![Arc::from([1,2])],1.0,0,SAMPLE_RATE*601));
+        assert!(!m.add_random(vec![Arc::from([1,2]);MAX_RANDOM_FILES+1],1.0,0,0));
+        assert!(m.voices.is_empty());
     }
 
     #[test]

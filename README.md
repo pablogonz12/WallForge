@@ -412,7 +412,7 @@ problems.
 
 What is next, roughly in order. Each item has an issue; a thumbs-up there is how priorities get decided.
 
-- [**Sound layers**](https://github.com/pablogonz12/WallForge/issues/2): 25 of the 77 scenes in our test library carry sound objects that are silent today.
+- [**Sound layers**](https://github.com/pablogonz12/WallForge/issues/2): scene sounds remain silent in ordinary app/daemon use. The experimental CLI opt-in handles loop, one-shot and bounded random playlists; triggered sounds and production enablement remain future work.
 - [**SceneScript**](https://github.com/pablogonz12/WallForge/issues/3): run the scripts scenes use for clocks, media panels and scripted camera moves.
 - [**Puppet (mesh) animation**](https://github.com/pablogonz12/WallForge/issues/4) for character scenes.
 - [**Bloom and HDR**](https://github.com/pablogonz12/WallForge/issues/5): renderer now includes scaled separable bloom and best-effort float HDR-to-SDR output. Pixel parity with Wallpaper Engine and true HDR display metadata are future work.

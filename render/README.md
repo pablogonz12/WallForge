@@ -68,7 +68,8 @@ Also supported:
 - `--no-audio-processing` is what Settings > Effects and power > "Disable audio capture for visualisers" passes to the
   renderer.
 
-Not yet: SceneScript, sound objects, puppet animation, parallax,
+Not yet: SceneScript, production-enabled scene sound (experimental opt-in only),
+puppet animation, parallax,
 mouse interaction, particle trails/ropes/control points. 3D scenes (perspective camera / `.mdl`) print one line and
 exit with code 3. The user-facing list is in [`docs/compatibility.md`](../docs/compatibility.md).
 
@@ -87,8 +88,14 @@ Scene sound playback is currently **disabled by default** pending review and
 integration testing of its isolated helper. The opt-in CLI flag
 --experimental-scene-sound is for isolated acceptance, not the application or
 daemon; it does not enable sound for ordinary wallpapers. The candidate supports visible
-`loop` and `single` sounds; random and multi-file objects and SceneScript
-triggers remain unsupported.
+`loop` and `single` sounds and now **random** sounds: a maximum eight predecoded
+candidate files per random layer, one chosen at a time with intervals uniformly
+sampled between `mintime` and `maxtime` in seconds (clamped to 0..600).
+Intervals advance only while the audio stream is playing; hiding and pausing
+preserve the remaining delay. Multitrack single/loop layers and SceneScript
+`startsilent` triggers remain unsupported. Random selection and timing are
+best-effort approximations and not verified to match Wallpaper Engine's native
+trigger scheduler.
 
 The helper rejects package archives larger than 128 MiB before reading them;
 the normal renderer's package loading is unchanged. A helper can therefore
@@ -100,8 +107,10 @@ address space, and opting into scene sound still runs a native FFmpeg decoder
 under the desktop user's permissions; protocol and format allowlists are not
 a full operating-system sandbox.
 Individual compressed sounds are limited to 16 MiB, cumulative
-compressed input to 32 MiB, retained PCM to 32 MiB, and voices to 32. Decoding
-uses an anonymous memory-backed file, not a named temporary file.
+compressed input to 32 MiB, retained PCM to 32 MiB, and voices to 32.
+The random playlist's eight-file cap is included in these aggregate budgets;
+repeated filenames share one PCM allocation. Decoding uses an anonymous
+memory-backed file, not a named temporary file.
 
 Pause is not an atomic guarantee of silence: it can race a resume already sent
 to the helper, and the server or device may have buffered samples. The
