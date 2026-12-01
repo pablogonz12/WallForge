@@ -112,12 +112,24 @@ class UpdateTests(unittest.TestCase):
         [backup] = self.backups()
         self.assertIn("tagged work", self.git("log", "my-work", "-1", "--format=%s", cwd=backup))
 
-    def test_upstream_tags_do_not_count_as_local_work(self):
+    def test_upstream_tag_does_not_allow_deleting_untracked_collision(self):
         self.git("tag", "v1", cwd=self.dest)  # a tag on a commit that is upstream
         self.block_fast_forward()
         r = self.update()
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertEqual(self.backups(), [])
+        [backup] = self.backups()
+        self.assertEqual((backup / "new.txt").read_bytes(), b"mine, untracked\n")
+
+    def test_fallback_retains_ignored_files_as_well(self):
+        (self.dest / ".git" / "info" / "exclude").write_text("private-cache/\n")
+        cache = self.dest / "private-cache" / "original.bin"
+        cache.parent.mkdir()
+        cache.write_bytes(b"\x00\xffrecover me")
+        self.block_fast_forward()
+        result = self.update()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        [backup] = self.backups()
+        self.assertEqual((backup / "private-cache" / "original.bin").read_bytes(), b"\x00\xffrecover me")
 
     def test_unreadable_index_keeps_the_backup(self):
         self.block_fast_forward()

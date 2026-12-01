@@ -28,7 +28,7 @@ SigLevel = Optional
 Server = https://pablogonz12.github.io/WallForge/arch/x86_64
 EOF
 grep -q wallforge.conf /etc/pacman.conf || echo 'Include = /etc/pacman.d/wallforge.conf' | sudo tee -a /etc/pacman.conf
-sudo pacman -Sy wallforge && wallforge
+sudo pacman -Syu wallforge && wallforge
 ```
 
 Everywhere else, [build from source](#from-source): it takes about a minute of compiling. You need to own Wallpaper
@@ -186,7 +186,7 @@ SigLevel = Optional
 Server = https://pablogonz12.github.io/WallForge/arch/x86_64
 EOF
 grep -q wallforge.conf /etc/pacman.conf || echo 'Include = /etc/pacman.d/wallforge.conf' | sudo tee -a /etc/pacman.conf
-sudo pacman -Sy wallforge
+sudo pacman -Syu wallforge
 ```
 
 Those packages are unsigned and the repository sets `SigLevel = Optional`; if you sign your own repositories, build

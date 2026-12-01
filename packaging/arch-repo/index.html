@@ -34,7 +34,7 @@ Server = https://pablogonz12.github.io/WallForge/arch/x86_64
 EOF
 grep -q wallforge.conf /etc/pacman.conf || echo 'Include = /etc/pacman.d/wallforge.conf' | sudo tee -a /etc/pacman.conf</code></pre>
   <p>Then install and keep it updated like any other package:</p>
-  <pre><code>sudo pacman -Sy wallforge</code></pre>
+  <pre><code>sudo pacman -Syu wallforge</code></pre>
   <p>Packages are unsigned; <code>SigLevel = Optional</code> accepts them without a key. If you prefer, build from
   source with the <a href="https://github.com/pgm1207/WallForge#from-source">install script</a> instead.</p>
 
