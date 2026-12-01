@@ -19,15 +19,18 @@ dual-monitor operation or pixel-perfect screenshot parity.
 
 ## Two-display scene and video results
 
-| Output | Backend | Size | Wallpaper | Presentation and lifecycle |
+| Output | Backend | Size | Wallpaper | Renderer submission and lifecycle |
 |---|---|---:|---|---|
-| WAYLAND-1 | nested Wayland | 1280x2094 | Generated multilayer scene with two effects | First-frame ready ACK, mapped WallForge background layer, 2 frames reported before clean SIGTERM |
-| WF-AUX | virtual headless | 1920x1080 | Generated MPEG4 test video, 320x180 at 12fps | First-frame ready ACK, mapped WallForge background layer, 42 frames reported before clean SIGTERM |
+| WAYLAND-1 | nested Wayland | 1280x2094 | Generated multilayer scene with two effects | Renderer first-frame ACK, mapped WallForge background layer, 2 submitted frames reported before clean SIGTERM |
+| WF-AUX | virtual headless | 1920x1080 | Generated MPEG4 test video, 320x180 at 12fps | Renderer first-frame ACK, mapped WallForge background layer, 42 submitted frames reported before clean SIGTERM |
 
 The compositor API (hyprctl -j monitors) listed both outputs and identified
 their respective wayland and headless backends. hyprctl -j layers
 reported one mapped layer-shell surface with namespace wallforge on each
-output. No renderer process crashed. The session terminated cleanly.
+output. The renderer wrote readiness markers after rendering/submitting
+frames and both processes exited cleanly. These observations do **not** prove
+that the compositor actually displayed each frame, which would require
+independent presentation-feedback or capture.
 
 The installed wallforge --doctor recognized Hyprland on Wayland,
 GTK/libadwaita, the validated app/renderer install, Wallpaper Engine assets
