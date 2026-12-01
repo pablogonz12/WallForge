@@ -84,7 +84,9 @@ Exit code 3 continues to mean an unrenderable scene; a renderable scene with omi
 ### Scene sound objects
 
 Scene sound playback is currently **disabled by default** pending review and
-integration testing of its isolated helper. The candidate supports visible
+integration testing of its isolated helper. The opt-in CLI flag
+--experimental-scene-sound is for isolated acceptance, not the application or
+daemon; it does not enable sound for ordinary wallpapers. The candidate supports visible
 `loop` and `single` sounds; random and multi-file objects and SceneScript
 triggers remain unsupported.
 

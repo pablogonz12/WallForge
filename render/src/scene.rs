@@ -508,7 +508,7 @@ mod tests {
                 ("particles/p.json", br#"{"material":"materials/p.json","emitter":[{"name":"boxrandom"}],"renderer":[{"name":"sprite"}]}"#.to_vec()),
                 ("materials/p.json", serde_json::to_vec(&mat).unwrap()),
             ];
-            let vfs = crate::pkg::Vfs { pkg: Some(crate::pkg::Pkg::parse(crate::pkg::build(&files)).unwrap()),
+            let vfs = crate::pkg::Vfs { pkg: Some(crate::pkg::Pkg::parse(crate::pkg::build(&files)).unwrap().into()),
                                        dir: std::path::PathBuf::new(), assets: None };
             let scene = parse(&json!({"general":{"orthogonalprojection":{"width":64,"height":64}},
                 "objects":[{"id":1,"particle":"particles/p.json"}]}), &Props::default()).unwrap();

@@ -199,10 +199,11 @@ pub fn run(args: Args) {
     }
     gl::load_with(|n| proc_addr(n) as *const _);
     set_opaque(&compositor, &surface, &qh, app.size);
-    // Keep disabled until end-to-end helper playback and lifecycle are verified.
-    const SCENE_AUDIO_ENABLED: bool = false;
+    // Explicit opt-in only. The GUI/daemon never request this until audio
+    // semantics, resource limits, and device lifecycle are fully accepted.
+    let scene_audio_enabled = args.scene_audio;
     let has_sound = !args.silent && args.volume != 0 && crate::scene_sound::prepare(&scn).is_some();
-    if has_sound && !SCENE_AUDIO_ENABLED {
+    if has_sound && !scene_audio_enabled {
         eprintln!("wallforge-render: note: scene audio disabled until helper supervision is integrated");
     }
     let mut audio: Option<crate::sound_worker::AudioWorker> = None;
@@ -252,7 +253,7 @@ pub fn run(args: Args) {
                     if unsafe { eglSwapBuffers(dpy, esurf) } == 0 {
                         eprintln!("wallforge-render: EGL swap failed; exiting"); break;
                     }
-                    if SCENE_AUDIO_ENABLED && has_sound && !audio_started {
+                    if scene_audio_enabled && has_sound && !audio_started {
                         audio_started = true;
                         match crate::scene_sound::helper_command(&args).and_then(crate::sound_worker::AudioWorker::start) {
                             Ok(worker) => audio = Some(worker),

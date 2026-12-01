@@ -148,6 +148,7 @@ fn fatal(msg: &str) -> ! { eprintln!("wallforge-render: {msg}"); std::process::e
 
 struct Args {
     audio_helper: bool,
+    scene_audio: bool,
     output: String,
     bg: PathBuf,
     scaling: Scaling,
@@ -174,18 +175,19 @@ struct Args {
 
 fn usage() -> ! {
     eprintln!("usage: wallforge-render --output NAME --bg <dir|video> [--scaling fill|fit|stretch] [--fps N] \
-               [--scale 25..100] [--hidden] [--layer background|bottom|top|overlay] [--window] [--silent] [--no-audio-processing] [--volume N] [--duration SECS] [--software] [--disable-particles] [--disable-bloom] [--assets-dir DIR] [--set-property key=value]...\n       wallforge-render --check <dir|video>   (probe, print one JSON line, no window)");
+               [--scale 25..100] [--hidden] [--layer background|bottom|top|overlay] [--window] [--silent] [--experimental-scene-sound] [--no-audio-processing] [--volume N] [--duration SECS] [--software] [--disable-particles] [--disable-bloom] [--assets-dir DIR] [--set-property key=value]...\n       wallforge-render --check <dir|video>   (probe, print one JSON line, no window)");
     std::process::exit(2)
 }
 
 fn parse_args() -> Args {
-    let mut a = Args { audio_helper: false, output: String::new(), bg: PathBuf::new(), scaling: Scaling::Fill, fps: 30.0,
+    let mut a = Args { audio_helper: false, scene_audio: false, output: String::new(), bg: PathBuf::new(), scaling: Scaling::Fill, fps: 30.0,
         layer: zwlr_layer_shell_v1::Layer::Background, window: false, duration: None, force_sw: false, disable_bloom: false, volume: 100, silent: false, check: false, assets_dir: None, props: vec![], make_test: None, with_tone: false, screenshot: None, ready_file: None, hidden: false, shot_size: (1920, 1080), shot_time: 0.0, scale: 100 };
     let mut it = std::env::args().skip(1);
     while let Some(k) = it.next() {
         let mut val = || it.next().unwrap_or_else(|| usage());
         match k.as_str() {
             "--scene-audio-helper" => a.audio_helper = true,
+            "--experimental-scene-sound" => a.scene_audio = true,
             "--output" => a.output = val(),
             "--bg" => a.bg = PathBuf::from(val()),
             "--scaling" => a.scaling = match val().as_str() { "fill" => Scaling::Fill, "fit" => Scaling::Fit, "stretch" => Scaling::Stretch, _ => usage() },
