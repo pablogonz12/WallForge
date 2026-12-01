@@ -129,3 +129,13 @@ class UpdaterTests(unittest.TestCase):
             updater.update()
         self.assertIn("LATE_EDIT", (self.prefix / "wallforge/config.py").read_text())
         self.assertEqual((self.prefix / "wallforge/release.txt").read_text(), "v1\n")
+
+    def test_invalid_manifest_disables_automatic_build_and_update(self):
+        (self.prefix / deploy.MANIFEST).write_text("[]")
+        self.assertIsNone(updater.current_commit())
+        self.assertEqual(updater.kind(), "other")
+        with mock.patch.object(deploy, "_run") as run:
+            self.assertFalse(updater.ensure_render())
+        run.assert_not_called()
+        with self.assertRaisesRegex(RuntimeError, "Not an updatable"):
+            updater.update()

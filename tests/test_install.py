@@ -373,3 +373,23 @@ deploy.install(source,prefix)
         status, detail = doctor._installation(self.prefix)
         self.assertEqual(status, doctor.BAD)
         self.assertIn("renderer missing or modified", detail)
+
+    def test_invalid_manifest_never_bypasses_identity_validation(self):
+        self.install()
+        (self.prefix / deploy.MANIFEST).write_text("not json")
+        with self.assertRaisesRegex(RuntimeError, "manifest is unreadable"):
+            deploy.validate(self.prefix)
+
+    def test_manifest_change_after_exchange_rolls_back(self):
+        before = self.baseline()
+        original = deploy._rename
+        tampered = False
+        def rename(source, destination, exchange=False):
+            nonlocal tampered
+            original(source, destination, exchange)
+            if exchange and not tampered:
+                tampered = True
+                (destination / deploy.MANIFEST).write_text("{}")
+        with mock.patch.object(deploy, "_rename", side_effect=rename), self.assertRaisesRegex(RuntimeError, "previous installation restored"):
+            self.install()
+        self.assertEqual(self.snapshot(), before)

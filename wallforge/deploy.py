@@ -71,10 +71,14 @@ def tree_digest(files: dict, prefix="") -> str:
     return hashlib.sha256(json.dumps(selected, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
 
+def has_manifest(root: Path) -> bool:
+    return os.path.lexists(root / MANIFEST)
+
+
 def metadata(root: Path) -> dict | None:
     try:
         path = root / MANIFEST
-        if path.stat().st_size > 4 * 1024 * 1024:
+        if path.is_symlink() or path.stat().st_size > 4 * 1024 * 1024:
             return None
         value = json.loads(path.read_text())
         if (isinstance(value, dict) and value.get("schema") == 1 and isinstance(value.get("source"), dict)
@@ -151,6 +155,8 @@ def _isolated_env(root: Path) -> dict:
 def validate(root: Path) -> None:
     """Check source/binary identity, Python syntax/imports and an asset-free renderer probe."""
     record = metadata(root)
+    if has_manifest(root) and record is None:
+        raise RuntimeError("Installation manifest is unreadable or invalid")
     if record:
         files = payload(root)
         if files != record["files"] or tree_digest(files) != record["source"].get("sha256"):
@@ -320,11 +326,14 @@ def _recover(prefix: Path) -> bool:
 
 def _activate(prefix: Path, candidate: Path) -> Path | None:
     record = {"state": "prepared", "other": str(candidate), "before": _identity(prefix),
-              "candidate": _identity(candidate)}
+              "candidate": _identity(candidate),
+              "manifest_sha256": digest(candidate / MANIFEST) if has_manifest(candidate) else None}
     _json(_journal(prefix), record)
     try:
         _rename(candidate, prefix, exchange=record["before"] is not None)
         _sync_dir(prefix.parent)
+        if record["manifest_sha256"] is not None and digest(prefix / MANIFEST) != record["manifest_sha256"]:
+            raise RuntimeError("Installation manifest changed during activation")
         validate(prefix)
         record["state"] = "committed"
         _json(_journal(prefix), record)

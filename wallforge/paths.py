@@ -107,9 +107,9 @@ def find_render(configured: str = "") -> Path | None:
     here = Path(__file__).resolve().parent
     from . import deploy
     record = deploy.metadata(here.parent)
-    if record and not configured:
+    if deploy.has_manifest(here.parent) and not configured:
         # Never silently pair a managed app with an unrelated system binary.
-        if record["renderer"].get("mode") == "web-only":
+        if record is None or record["renderer"].get("mode") == "web-only":
             return None
         cands = [here.parent / deploy.RENDERER]
     else:

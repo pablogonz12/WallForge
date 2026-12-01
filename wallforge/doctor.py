@@ -175,6 +175,8 @@ def _installation(root=None) -> tuple[str, str]:
     root = root or Path(__file__).resolve().parents[1]
     record = deploy.metadata(root)
     if not record:
+        if deploy.has_manifest(root):
+            return BAD, "installation manifest is invalid; recover or reinstall the managed release"
         return WARN, "no managed installation manifest; app/renderer pairing cannot be verified"
     source, renderer = record["source"], record["renderer"]
     revision = source.get("commit") or "unknown/local snapshot"

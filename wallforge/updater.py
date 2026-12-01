@@ -25,6 +25,8 @@ def kind() -> str:
     record = deploy.metadata(ROOT)
     if record:
         return "managed" if record.get("prefix") == str(ROOT) else "other"
+    if deploy.has_manifest(ROOT):
+        return "other"  # damaged managed metadata must not fall back to an in-place Git update
     if (ROOT / ".git").exists():
         return "git"
     return "package" if any(ROOT.is_relative_to(p) for p in (Path("/usr"), Path("/opt"))) else "other"
@@ -32,6 +34,8 @@ def kind() -> str:
 
 def current_commit() -> str | None:
     record = deploy.metadata(ROOT)
+    if deploy.has_manifest(ROOT) and record is None:
+        return None
     if record:
         try:
             if deploy.payload(ROOT) == record["files"]:
@@ -113,19 +117,25 @@ def ensure_render() -> bool:
     """Build in development checkouts only; managed releases are never repaired in place."""
     global BUILD_ERROR
     record = deploy.metadata(ROOT)
+    if deploy.has_manifest(ROOT) and record is None:
+        BUILD_ERROR = "Invalid installation manifest; recover or reinstall the managed release"
+        return False
     if record:
         if record["renderer"].get("mode") == "web-only":
             BUILD_ERROR = "Web-only installation; rerun install.sh to add the native renderer"
             return False
         binary = ROOT / deploy.RENDERER
-        if binary.is_file() and deploy.digest(binary) == record["renderer"].get("binary_sha256"):
-            return True
+        try:
+            if binary.is_file() and deploy.digest(binary) == record["renderer"].get("binary_sha256"):
+                return True
+        except OSError:
+            pass
         BUILD_ERROR = "Managed renderer is missing or modified; reinstall a validated candidate"
         return False
     crate = ROOT / "render"
     if (crate / "target/release/wallforge-render").is_file():
         return True
-    if not (crate / "Cargo.toml").is_file() or not shutil.which("cargo"):
+    if kind() != "git" or not (crate / "Cargo.toml").is_file() or not shutil.which("cargo"):
         return False
     try:
         deploy._run(["cargo", "build", "--release", "--locked", "-q"], cwd=crate, timeout=1200)

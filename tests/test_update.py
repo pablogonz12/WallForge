@@ -198,5 +198,25 @@ class UpdateTests(unittest.TestCase):
         self.assertEqual(self.backups(), [])
 
 
+    def test_failed_build_never_changes_live_git_head_or_origin(self):
+        old_head = self.git("rev-parse", "HEAD", cwd=self.dest)
+        old_origin = self.git("remote", "get-url", "origin", cwd=self.dest)
+        self.release()
+        self.env["FAKE_BUILD_FAIL"] = "1"
+        result = self.update()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(self.git("rev-parse", "HEAD", cwd=self.dest), old_head)
+        self.assertEqual(self.git("remote", "get-url", "origin", cwd=self.dest), old_origin)
+        self.assertEqual((self.dest / "wallforge/release.txt").read_text(), "v1\n")
+
+    def test_downloaded_legacy_installer_is_refused(self):
+        (self.upstream / "wallforge/deploy.py").unlink()
+        self.commit(self.upstream, "legacy revision")
+        result = self.update()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("does not support staged installation", result.stderr)
+        self.assertEqual(self.backups(), [])
+
+
 if __name__ == "__main__":
     unittest.main()
