@@ -34,9 +34,13 @@ sudo pacman -Syu wallforge && wallforge
 Everywhere else, [build from source](#from-source): it takes about a minute of compiling. You need to own Wallpaper
 Engine on Steam for the Workshop library and its shared assets; WallForge never ships or redistributes its files.
 
-**Works on:** niri (tested), KDE Plasma on KWin 6.8 (tested), GNOME Shell 51 via the bundled extension (tested, video
-wallpapers). Hyprland, Sway, river, Wayfire and labwc should work through `wlr-layer-shell` but are not tested yet:
-[reports welcome](https://github.com/pablogonz12/WallForge/issues?q=is%3Aopen+label%3A%22good+first+issue%22). Wayland only.
+**Works on:** niri (tested), KDE Plasma on KWin 6.8 (tested) and GNOME Shell 51 via its
+bundled extension (video wallpapers tested). Sway, Wayfire and labwc pass
+isolated headless CI. Hyprland 0.57.2 has passed nested tests of layer-shell
+mapping, first-renderer-frame submission and two virtual outputs, but the
+visual output has **not** been screenshot-verified; physical multi-monitor
+Hyprland sessions and river remain untested. All require Wayland. See the
+[Hyprland integration report](docs/hyprland-acceptance-2026-12-01.md).
 
 **Contents** · [Why](#why-wallforge) · [What it plays](#what-it-plays) · [Screenshots](#screenshots) ·
 [Performance](#performance) · [Rotation](#rotation) · [Features](#features) · [Install](#install) ·
@@ -158,7 +162,9 @@ Keyboard: `Ctrl+F` search · `Ctrl+R` random wallpaper · `Ctrl+Shift+N` rotate 
 
   | Desktop | How it draws | Tested |
   |---|---|---|
-  | niri, Hyprland, Sway, river, Wayfire, labwc | `wlr-layer-shell` | niri; Sway, labwc and Wayfire in headless CI |
+  | niri | `wlr-layer-shell` | Active Wayland desktop |
+  | Hyprland | `wlr-layer-shell` | 0.57.2 nested: layer mapping and frame submission on two outputs; screenshots and physical monitors unverified. [Report](docs/hyprland-acceptance-2026-12-01.md) |
+  | Sway, river, Wayfire, labwc | `wlr-layer-shell` | Sway, labwc and Wayfire in headless CI; river untested |
   | KDE Plasma (Wayland) | `wlr-layer-shell` (KWin has implemented it since Plasma 5.20) | KWin 6.8 |
   | GNOME 51 | the bundled GNOME Shell extension (Settings > Setup > Install GNOME extension, or `install.sh`; log out and in once) | GNOME Shell 51, video wallpapers, headless |
 

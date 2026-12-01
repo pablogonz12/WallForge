@@ -3,6 +3,13 @@
 What WallForge plays, by wallpaper type and by Wallpaper Engine feature. If a wallpaper misbehaves and the reason is
 not listed here, please [report it](troubleshooting.md#reporting-a-wallpaper-that-renders-wrongly).
 
+Hyprland 0.57.2 has a nested Wayland scene/video test with two
+virtual outputs, rather than full physical-display certification. The
+compositor's layer map and renderer ready-file show the surfaces were created
+and frames were submitted, but without compositor presentation-feedback or
+working screenshot capture they do not prove final visible presentation.
+See [the dated Hyprland report](hyprland-acceptance-2026-12-01.md).
+
 ## By type
 
 | Type | Player | Status |
