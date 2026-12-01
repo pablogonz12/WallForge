@@ -217,6 +217,16 @@ class Supervisor:
         it = self._item(iid)
         if not it or it.broken:
             return None
+        if getattr(it, "kind", None) == "web":
+            probe = getattr(self.eng, "web_missing", None)
+            unavailable = probe() if callable(probe) else ""
+            if unavailable:
+                # A missing compositor protocol or runtime is deterministic,
+                # not a renderer crash. Do not consume the crash budget or
+                # busy-spin on the same unavailable wallpaper every 50 ms.
+                self.next_try[name] = self.now() + 30
+                log.warning("%s: web wallpaper unavailable: %s", name, unavailable)
+                return None
         try:
             self.eng.start(cfg, it, name)
         except Exception as e:

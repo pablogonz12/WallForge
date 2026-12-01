@@ -288,6 +288,22 @@ class SupervisorTests(unittest.TestCase):
             self.assertEqual(len(attempts), daemon.CRASH_LIMIT + 1)
         self.assertEqual(sum("giving up" in line for line in logs.output), 1)
 
+    def test_deterministic_web_unavailability_does_not_exhaust_crash_budget(self):
+        self.live = live(("DP-2", "A"))
+        self.sup.items = {"1": SimpleNamespace(id="1", broken="", kind="web")}
+        state = {"missing": "GNOME has no layer-shell"}
+        self.eng.web_missing = lambda: state["missing"]
+        with self.assertLogs("wallforge.daemon", level="WARNING") as logs:
+            for _ in range(20):
+                self.tick(dt=4)
+        self.assertEqual(self.eng.started, [])
+        self.assertEqual(self.sup.starts["DP-2"], [])
+        self.assertEqual(self.sup.gave_up, {})
+        self.assertTrue(any("web wallpaper unavailable" in line for line in logs.output))
+        state["missing"] = ""
+        self.tick(dt=31)
+        self.assertEqual(self.eng.started, ["DP-2"])
+
     def test_missing_item_is_not_counted_as_a_failed_start(self):
         self.live = live(("DP-2", "A"))
         self.sup.items = {}
