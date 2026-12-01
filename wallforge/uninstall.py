@@ -9,7 +9,7 @@ from __future__ import annotations
 import subprocess
 from dataclasses import dataclass
 
-from . import importer, library, paths
+from . import importer, library, paths, workshop
 
 
 @dataclass
@@ -44,6 +44,8 @@ def run(it: library.Item, opener=None) -> str:
         importer.remove(it.dir)
         return "deleted"
     if p.action == "unsubscribe":
+        if workshop.in_flatpak():
+            raise RuntimeError("Unsubscribe through Steam outside the Flatpak; no files were changed")
         (opener or _open)(steam_url(it.workshop_id))
         return "unsubscribe"
     raise importer.ImportError_("This wallpaper cannot be uninstalled from WallForge")

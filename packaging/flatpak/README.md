@@ -34,18 +34,29 @@ in flatpak-builder's download phase; Cargo runs offline and locked.
       --state-dir=.flatpak-builder \
       flatpak-build packaging/flatpak/dev.wallforge.Wallforge.json
 
-The finish stage is required to apply finish-args, including read-only Steam
-mounts. Running only --build-only and then invoking --run leaves these mounts
-unavailable and produces misleading missing-Workshop warnings.
+A normal Flatpak build must run the finish stage. The development command
+flatpak-builder --run executes inside the SDK-based builder sandbox and is NOT
+proof that an installed application has the intended runtime filesystem
+permissions, nor that the host Wayland compositor accepts its layer shell.
 
-Run the app's setup diagnostics from the completed local build:
+For an actual installed-app acceptance test, export to a local repository,
+install it for the current user, and run its diagnostics under the GNOME
+Platform runtime:
 
-    flatpak-builder --run flatpak-build \
-      packaging/flatpak/dev.wallforge.Wallforge.json wallforge --doctor
+    flatpak-builder --user --force-clean --repo=flatpak-repo \
+      --state-dir=.flatpak-builder \
+      flatpak-build packaging/flatpak/dev.wallforge.Wallforge.json
+    flatpak install --user --noninteractive flatpak-repo dev.wallforge.Wallforge
+    flatpak run --user dev.wallforge.Wallforge --doctor
 
-For isolated UI testing, substitute wallforge without --doctor. You can
-also export/install a temporary local repository using --repo=flatpak-repo
-and flatpak install --user, without submitting anything to Flathub.
+The normal installed Flatpak is subject to finish-args. The test can be
+uninstalled without deleting its private application data:
+
+    flatpak uninstall --user dev.wallforge.Wallforge
+
+Use flatpak-builder --run only for developer checks of the build environment.
+Neither kind of test can override niri/Sway/Hyprland's layer-shell security
+restrictions.
 
 The initial manifest source is the repository source tree for development.
 Before publishing to Flathub, use a Git source pinned to an actual reviewed
@@ -54,28 +65,38 @@ lockfile or Python requirements change.
 
 ## Steam / Workshop content access
 
-By default the manifest grants **read-only** access to the traditional Steam
-paths ~/.local/share/Steam and ~/.steam, with no blanket home permission.
-It deliberately does not grant arbitrary /mnt mount points. To allow a
-secondary library use a narrow override, for example:
+By default the manifest grants read-only access to just two paths
+beneath host XDG_DATA_HOME/Steam: the Workshop content for app 431960, and
+Wallpaper Engine's shared assets. It does not grant access to the entire
+Steam directory, Steam account details, ~/.steam, or the rest of your home.
+
+If a Steam library lives on a different disk, grant only the corresponding
+Workshop and asset folders, not the entire disk:
 
     flatpak override --user \
-      --filesystem=/mnt/games/Steam:ro \
+      --filesystem=/mnt/games/Steam/steamapps/workshop/content/431960:ro \
+      --filesystem=/mnt/games/Steam/steamapps/common/wallpaper_engine/assets:ro \
       --env=WALLFORGE_STEAM=/mnt/games/Steam dev.wallforge.Wallforge
 
-When using Steam's own Flatpak, additionally grant the separate Steam data
-directory, which is **not** shared by default:
+For the separate Steam Flatpak, give the relevant paths under its own data
+directory, which are not shared by default:
 
     flatpak override --user \
-      --filesystem=~/.var/app/com.valvesoftware.Steam/data/Steam:ro \
+      --filesystem=~/.var/app/com.valvesoftware.Steam/data/Steam/steamapps/workshop/content/431960:ro \
+      --filesystem=~/.var/app/com.valvesoftware.Steam/data/Steam/steamapps/common/wallpaper_engine/assets:ro \
+      --env=WALLFORGE_STEAM=~/.var/app/com.valvesoftware.Steam/data/Steam \
       dev.wallforge.Wallforge
 
-Your local WallForge app data under ~/.var/app/dev.wallforge.Wallforge is
-writable, but the shared host Steam files are intentionally read-only. Thus
-Discover cannot write new Workshop subscriptions into the host Steam folder.
-Use Steam on the host to subscribe, or import files to the app's private
-library. Wallpaper Engine's optional shared shader assets must also be
-readable under an explicitly permitted Steam directory.
+If a Steam installation is at ~/.steam/steam, grant its specific Workshop
+content and shared asset directories in the same way. Secondary libraries
+listed in libraryfolders.vdf are not available without explicit grants.
+
+Local WallForge data under ~/.var/app/dev.wallforge.Wallforge is writable,
+but host Steam content stays read-only. Discover opens the public Workshop
+page through the desktop portal rather than pretending to subscribe through
+a Steam process not available in Flatpak. Subscribing or unsubscribing must
+be done using Steam outside this app. The sandbox never stops a currently
+visible wallpaper merely to attempt host Steam unsubscribe.
 
 The host systemd user service and GNOME Shell extension are not installed
 by the Flatpak recipe. They require separate host packaging. Browsing, native

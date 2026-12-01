@@ -30,7 +30,10 @@ class FlatpakManifestTests(unittest.TestCase):
         grants = json.loads(ROOT_MANIFEST.read_text())["finish-args"]
         self.assertIn("--socket=wayland", grants)
         self.assertIn("--device=dri", grants)
-        self.assertIn("--filesystem=xdg-data/Steam:ro", grants)
+        self.assertIn("--filesystem=xdg-data/Steam/steamapps/workshop/content/431960:ro", grants)
+        self.assertIn("--filesystem=xdg-data/Steam/steamapps/common/wallpaper_engine/assets:ro", grants)
+        self.assertNotIn("--filesystem=xdg-data/Steam:ro", grants)
+        self.assertNotIn("--filesystem=~/.steam:ro", grants)
         self.assertNotIn("--filesystem=home", grants)
         self.assertNotIn("--filesystem=host", grants)
         self.assertNotIn("--socket=inherit-wayland-socket", grants)

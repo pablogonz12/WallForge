@@ -10,8 +10,8 @@
     "--socket=wayland",
     "--socket=pulseaudio",
     "--device=dri",
-    "--filesystem=xdg-data/Steam:ro",
-    "--filesystem=~/.steam:ro"
+    "--filesystem=xdg-data/Steam/steamapps/workshop/content/431960:ro",
+    "--filesystem=xdg-data/Steam/steamapps/common/wallpaper_engine/assets:ro"
   ],
   "modules": [
     {

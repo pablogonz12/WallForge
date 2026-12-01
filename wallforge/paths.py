@@ -14,10 +14,14 @@ OWN_ASSETS = DATA / "wallforge/assets"  # assets fetched by wallforge itself
 
 
 def steam_roots() -> list[Path]:
-    cands = [os.environ.get("WALLFORGE_STEAM"), DATA / "Steam",
-             # The host Steam data location remains outside a Flatpak app's
-             # private XDG_DATA_HOME even when xdg-data/Steam is shared.
-             HOME / ".local/share/Steam", HOME / ".steam/steam", HOME / ".steam/root",
+    in_flatpak = bool(os.environ.get("FLATPAK_ID")) or Path("/.flatpak-info").is_file()
+    cands = [os.environ.get("WALLFORGE_STEAM"), DATA / "Steam"]
+    # The Flatpak's private XDG_DATA_HOME does not identify host Steam, and
+    # restricted bind mounts can expose selected Workshop/asset subtrees.
+    # Keep native installs' search ordering exactly as it was before Flatpak.
+    if in_flatpak:
+        cands.append(HOME / ".local/share/Steam")
+    cands += [HOME / ".steam/steam", HOME / ".steam/root",
              HOME / ".var/app/com.valvesoftware.Steam/.local/share/Steam",
              HOME / ".var/app/com.valvesoftware.Steam/data/Steam", HOME / "snap/steam/common/.local/share/Steam"]
     seen, out = set(), []

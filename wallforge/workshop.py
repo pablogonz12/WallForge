@@ -6,6 +6,7 @@ Usage: workshop_browse.py [query] [--sort trend|mostrecent|totaluniquesubscriber
        [--page N] [--tag Scene --tag Video] [--period 7] [--details ID ...]
 """
 import json
+import os
 import re
 import time
 import urllib.parse
@@ -139,11 +140,18 @@ from pathlib import Path
 from . import paths
 
 
+def in_flatpak() -> bool:
+    """Host Steam's launcher and authenticated CDP session are not exported."""
+    return bool(os.environ.get("FLATPAK_ID")) or Path("/.flatpak-info").is_file()
+
+
 def installed(item_id: str) -> bool:
     return any((d / str(item_id) / "project.json").is_file() for d in paths.workshop_dirs())
 
 
 def open_in_steam(item_id: str):
+    if in_flatpak():
+        raise RuntimeError("Steam subscriptions must be managed by the host Steam client")
     subprocess.Popen(["steam", "-ifrunning", f"steam://url/CommunityFilePage/{item_id}"],
                      stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
 
@@ -187,6 +195,10 @@ async def _cdp_subscribe(port: int, item_id: str) -> str:
 def subscribe(item_id: str) -> str:
     """Open the item in Steam and click Subscribe there. Returns a short status string.
     Falls back to 'manual' (page open, user clicks) when Steam's debug port is unavailable."""
+    if in_flatpak():
+        # No Steam subprocess, host CDP session or filesystem write authority
+        # exists inside this sandbox. The UI opens the HTTPS page through a portal.
+        return "manual-flatpak"
     open_in_steam(item_id)
     port = _cdp_port()
     if not port:

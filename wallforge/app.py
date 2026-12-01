@@ -435,9 +435,13 @@ class Window(Adw.ApplicationWindow):
         tools.append(reset)
         tools.append(close)
         box.append(tools)
-        if uninstall.plan(it).action != "none":
-            rm = Gtk.Button(label="Uninstall", tooltip_text="Remove this wallpaper from your computer")
-            rm.add_css_class("destructive-action")
+        plan = uninstall.plan(it)
+        if plan.action != "none":
+            external = plan.action == "unsubscribe" and workshop.in_flatpak()
+            rm = Gtk.Button(label="Manage in Steam" if external else "Uninstall",
+                            tooltip_text="Open Workshop in your browser" if external else "Remove this wallpaper")
+            if not external:
+                rm.add_css_class("destructive-action")
             rm.connect("clicked", lambda _b: self.uninstall_item(it))
             box.append(rm)
 
@@ -1307,7 +1311,9 @@ class Window(Adw.ApplicationWindow):
             row = Gtk.Box(spacing=6)
             row.append(btn)
             if workshop.installed(r["id"]):
-                rm = Gtk.Button(icon_name="user-trash-symbolic", tooltip_text="Uninstall: unsubscribe in Steam")
+                rm = Gtk.Button(icon_name="user-trash-symbolic",
+                                tooltip_text=("Manage in browser: unsubscribe on host Steam"
+                                              if workshop.in_flatpak() else "Uninstall: unsubscribe in Steam"))
                 rm.add_css_class("flat")
                 rm.connect("clicked", lambda _b, i=r["id"]: self._uninstall_workshop(i))
                 row.append(rm)
@@ -1326,10 +1332,20 @@ class Window(Adw.ApplicationWindow):
             btn.set_label("Installed")
             btn.set_sensitive(False)
         else:
-            btn.set_label("Get")
+            btn.set_label("Open Workshop" if workshop.in_flatpak() else "Get")
             btn.add_css_class("suggested-action")
 
     def _on_get(self, btn, r):
+        if workshop.in_flatpak():
+            # Host Steam's executable and CDP port are not exposed by this
+            # sandbox. Open the public page via the desktop portal instead.
+            try:
+                Gio.AppInfo.launch_default_for_uri(workshop.item_url(r["id"]), None)
+                self.toasts.add_toast(Adw.Toast(
+                    title="Subscribe using Steam outside Flatpak; it will sync the wallpaper"))
+            except Exception as e:
+                self.toasts.add_toast(Adw.Toast(title=f"Could not open Workshop: {e}"))
+            return
         btn.set_sensitive(False)
         btn.set_label("Subscribing...")
 
@@ -1704,6 +1720,16 @@ class Window(Adw.ApplicationWindow):
         p = uninstall.plan(it)
         if p.action == "none":
             self.toasts.add_toast(Adw.Toast(title=p.message))
+            return
+        if p.action == "unsubscribe" and workshop.in_flatpak():
+            # Never stop an active wallpaper for an unavailable Steam action.
+            # The website can open through the portal without host Steam write access.
+            try:
+                Gio.AppInfo.launch_default_for_uri(workshop.item_url(it.workshop_id), None)
+                self.toasts.add_toast(Adw.Toast(
+                    title="Unsubscribe in host Steam; current wallpaper remains playing"))
+            except Exception as e:
+                self.toasts.add_toast(Adw.Toast(title=f"Could not open Workshop: {e}"))
             return
         active = self._active_outputs(it)
         body = p.message + (f"\n\nIt is playing on {', '.join(active)}; that wallpaper will be stopped first." if active else "")

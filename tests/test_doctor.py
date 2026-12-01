@@ -80,16 +80,18 @@ class FlatpakSessionTests(unittest.TestCase):
         from unittest import mock
 
         for desktop in ("niri", "sway", "Hyprland"):
-            with self.subTest(desktop=desktop), mock.patch.dict("os.environ", {
-                "FLATPAK_ID": "dev.wallforge.Wallforge",
-                "XDG_CURRENT_DESKTOP": desktop,
-                "XDG_SESSION_TYPE": "wayland",
-                "WAYLAND_DISPLAY": "wayland-1"
-            }, clear=True):
-                status, message = doctor._session()
-                self.assertEqual(status, doctor.WARN)
-                self.assertIn("withholds layer-shell", message)
-                self.assertIn("host install", message)
+            for preferred, session in ((desktop,""), ("",desktop)):
+                with self.subTest(desktop=desktop, preferred=preferred), mock.patch.dict("os.environ", {
+                    "FLATPAK_ID": "dev.wallforge.Wallforge",
+                    "XDG_CURRENT_DESKTOP": preferred,
+                    "XDG_SESSION_DESKTOP": session,
+                    "XDG_SESSION_TYPE": "wayland",
+                    "WAYLAND_DISPLAY": "wayland-1"
+                }, clear=True):
+                    status, message = doctor._session()
+                    self.assertEqual(status, doctor.WARN)
+                    self.assertIn("withholds layer-shell", message)
+                    self.assertIn("host install", message)
 
 
 class WebOnlyRendererTests(unittest.TestCase):

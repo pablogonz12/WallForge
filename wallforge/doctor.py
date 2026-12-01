@@ -57,8 +57,10 @@ def _layer_shell() -> tuple[bool, str]:
 def _session() -> tuple[str, str]:
     kind = (os.environ.get("XDG_SESSION_TYPE") or "").lower()
     desktop = os.environ.get("XDG_CURRENT_DESKTOP", "") or "?"
+    session_desktop = os.environ.get("XDG_SESSION_DESKTOP", "")
+    restricted_desktop = f"{desktop}:{session_desktop}".lower()
     if (os.environ.get("FLATPAK_ID") or Path("/.flatpak-info").is_file()) and any(
-        name in desktop.lower() for name in ("niri", "sway", "hyprland")
+        name in restricted_desktop for name in ("niri", "sway", "hyprland")
     ):
         return WARN, (f"{desktop} Flatpak sandbox: this compositor withholds layer-shell "
                       "from restricted Wayland clients; the Flatpak UI can open, but scene, "

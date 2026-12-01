@@ -33,8 +33,8 @@ class WebPlayerCapabilityTests(unittest.TestCase):
     def test_supported_compositor_uses_installed_typelibs(self):
         gi = SimpleNamespace(require_version=mock.Mock())
         with mock.patch.dict(os.environ, {
-            "XDG_CURRENT_DESKTOP": "sway", "XDG_SESSION_DESKTOP": "sway"
-        }), mock.patch.dict(sys.modules, {"gi": gi}):
+            "XDG_CURRENT_DESKTOP": "sway", "XDG_SESSION_DESKTOP": "sway", "FLATPAK_ID": ""
+        }), mock.patch.object(webplayer.Path, "is_file", return_value=False), mock.patch.dict(sys.modules, {"gi": gi}):
             self.assertEqual(webplayer.available(), "")
             self.assertEqual(gi.require_version.call_count, 2)
 
@@ -44,7 +44,9 @@ class WebPlayerCapabilityTests(unittest.TestCase):
                 raise ValueError("not installed")
         gi = SimpleNamespace(require_version=require)
         with mock.patch.dict(os.environ, {"XDG_CURRENT_DESKTOP": "niri",
-                                         "XDG_SESSION_DESKTOP": ""}), mock.patch.dict(sys.modules, {"gi": gi}):
+                                         "XDG_SESSION_DESKTOP": "", "FLATPAK_ID": ""}), mock.patch.object(
+                                             webplayer.Path, "is_file", return_value=False
+                                         ), mock.patch.dict(sys.modules, {"gi": gi}):
             self.assertEqual(webplayer.available(), "gtk4-layer-shell")
 
 

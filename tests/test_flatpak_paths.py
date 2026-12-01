@@ -1,4 +1,4 @@
-"""Discover host Steam data even when a Flatpak has a private XDG data home."""
+"""Find host Steam libraries in Flatpak, preserving native search priority."""
 import tempfile
 import unittest
 from pathlib import Path
@@ -17,7 +17,9 @@ class FlatpakSteamPathsTests(unittest.TestCase):
             sandbox_data.mkdir(parents=True)
             with mock.patch.object(paths, "HOME", home), \
                  mock.patch.object(paths, "DATA", sandbox_data), \
-                 mock.patch.dict("os.environ", {"WALLFORGE_STEAM": ""}):
+                 mock.patch.object(paths.Path, "is_file", return_value=False), \
+                 mock.patch.dict("os.environ", {"WALLFORGE_STEAM": "",
+                                               "FLATPAK_ID": "dev.wallforge.Wallforge"}):
                 self.assertEqual(paths.steam_roots(), [root.resolve()])
                 self.assertEqual(paths.workshop_dirs(),
                                  [root / "steamapps/workshop/content/431960"])
@@ -32,8 +34,26 @@ class FlatpakSteamPathsTests(unittest.TestCase):
             (sandbox_data / "Steam").symlink_to(root, target_is_directory=True)
             with mock.patch.object(paths, "HOME", home), \
                  mock.patch.object(paths, "DATA", sandbox_data), \
-                 mock.patch.dict("os.environ", {"WALLFORGE_STEAM": str(root)}):
+                 mock.patch.object(paths.Path, "is_file", return_value=False), \
+                 mock.patch.dict("os.environ", {"WALLFORGE_STEAM": str(root),
+                                               "FLATPAK_ID": "dev.wallforge.Wallforge"}):
                 self.assertEqual(paths.steam_roots(), [root.resolve()])
+
+    def test_native_custom_data_root_does_not_override_steam_priority(self):
+        with tempfile.TemporaryDirectory() as temp:
+            home = Path(temp)
+            host = home / ".local/share/Steam"
+            steam = home / ".steam/steam"
+            (host / "steamapps").mkdir(parents=True)
+            (steam / "steamapps").mkdir(parents=True)
+            custom = home / "other-data"
+            custom.mkdir()
+            with mock.patch.object(paths, "HOME", home), \
+                 mock.patch.object(paths, "DATA", custom), \
+                 mock.patch.object(paths.Path, "is_file", return_value=False), \
+                 mock.patch.dict("os.environ", {"WALLFORGE_STEAM": "",
+                                               "FLATPAK_ID": ""}):
+                self.assertEqual(paths.steam_roots(), [steam.resolve()])
 
 
 if __name__ == "__main__":
