@@ -1,6 +1,6 @@
 [Unit]
 Description=WallForge live wallpapers (session daemon)
-Documentation=https://github.com/pgm1207/WallForge
+Documentation=https://github.com/pablogonz12/WallForge
 PartOf=graphical-session.target
 After=graphical-session.target
 

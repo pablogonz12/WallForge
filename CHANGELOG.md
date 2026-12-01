@@ -1,5 +1,29 @@
 # Changelog
 
+## Unreleased
+
+### Reliability
+
+- Ignore disabled niri outputs, preserve their assignments, and distinguish an empty display snapshot from a failed query.
+  The daemon can wait with all displays disabled instead of treating that state as a lost session.
+- Desktop startup hooks request the systemd user service when available, with a direct-daemon fallback.
+- Separate apply-completion callbacks from watchdog state. Property debounces retain their original wallpaper,
+  stale Discover replies are discarded, and library scans run in workers with incremental card creation.
+- Preloading and rotation share one next-item plan per output. Renderer operations are serialized across processes.
+  Both ordinary switches and spare promotion require a fresh first-frame acknowledgement before retiring the old
+  renderer. An unacknowledged replacement is cancelled after a bounded wait of up to 15 seconds.
+- Reclaim scene textures, effect programs, particle buffers and other GL allocations in their owning context,
+  including allocations retained by failed effect chains.
+- Wake the event loop when captured audio spectra change. This repairs audio-reactive visual updates; it does not
+  add scene sound playback or enable the separate scene-sound draft.
+- Pause embedded-video decoder workers with presentation and freeze their media clock while paused or hidden.
+- Retain every fresh-clone update backup, including ignored and untracked data. Full staged app/renderer update
+  activation is still outstanding; backup preservation does not make the existing updater transactional.
+- Bind manual Arch package builds to the requested release tag and use `pacman -Syu` in installation instructions.
+- Normalize repository links to the canonical owner without changing the extension ID or installed application IDs.
+
+Validation, rollout limits and remaining work are recorded in [the reliability work log](docs/reliability-2026-12-01.md).
+
 ## 0.9.0 (2026-11-30)
 
 ### Fixed
@@ -47,7 +71,7 @@
 
 - **One-line install and update.** `install.sh` now really installs into `~/.local/opt/wallforge` (sources, menu
   entry, `wallforge` command, login service, renderer build), so the README's promise holds. `update.sh` updates an
-  install from `main`: `curl -fsSL https://raw.githubusercontent.com/pgm1207/WallForge/main/update.sh | bash`. It
+  install from `main`: `curl -fsSL https://raw.githubusercontent.com/pablogonz12/WallForge/main/update.sh | bash`. It
   fast-forwards the installed copy when it has one, falls back to a fresh download, rebuilds the renderer and
   restarts a running session; `--no-build` skips the build.
 

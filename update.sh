@@ -1,13 +1,13 @@
 #!/bin/bash
 # update.sh — update an installed WallForge to the latest main, in one line:
 #
-#   curl -fsSL https://raw.githubusercontent.com/pgm1207/WallForge/main/update.sh | bash
+#   curl -fsSL https://raw.githubusercontent.com/pablogonz12/WallForge/main/update.sh | bash
 #
 # Downloads the current main branch into a temporary folder, installs it over ~/.local/opt/wallforge (rebuilding the
 # native renderer) and restarts a running session. Options pass through to install.sh, e.g.
 #   curl -fsSL .../update.sh | bash -s -- --no-build
 set -euo pipefail
-REPO="${WALLFORGE_REPO:-https://github.com/pgm1207/WallForge}"
+REPO="${WALLFORGE_REPO:-https://github.com/pablogonz12/WallForge}"
 REF="${WALLFORGE_REF:-main}"
 
 if ! command -v git >/dev/null; then

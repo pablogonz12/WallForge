@@ -20,7 +20,7 @@ from pathlib import Path
 
 from . import importer, paths
 
-UA = "WallForge/0.9 (https://github.com/pgm1207/WallForge)"
+UA = "WallForge/0.9 (https://github.com/pablogonz12/WallForge)"
 API = "https://commons.wikimedia.org/w/api.php"
 SOURCE = "Wikimedia"
 PAGE_SIZE = 24  # raw search hits per page; portrait/low-res ones are filtered out afterwards

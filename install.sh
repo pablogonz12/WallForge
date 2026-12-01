@@ -57,7 +57,7 @@ fi
 chmod +x "$PREFIX/wallforge.sh"
 # Keep a git history in the installed copy so update.sh can fast-forward instead of downloading everything again.
 if [ "$(readlink -f "$here")" = "$(readlink -f "$PREFIX")" ] && command -v git >/dev/null && [ ! -d "$PREFIX/.git" ]; then
-  origin="$(git -C "$here" config --get remote.origin.url 2>/dev/null || echo https://github.com/pgm1207/WallForge)"
+  origin="$(git -C "$here" config --get remote.origin.url 2>/dev/null || echo https://github.com/pablogonz12/WallForge)"
   git -C "$PREFIX" init -q && git -C "$PREFIX" remote add origin "$origin" 2>/dev/null || true
 fi
 

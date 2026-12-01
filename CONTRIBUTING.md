@@ -5,9 +5,9 @@ Wallpaper Engine; see [Reporting a wallpaper](docs/troubleshooting.md#reporting-
 
 ## Where to start
 
-- Issues labelled [good first issue](https://github.com/pgm1207/WallForge/issues?q=is%3Aopen+label%3A%22good+first+issue%22)
+- Issues labelled [good first issue](https://github.com/pablogonz12/WallForge/issues?q=is%3Aopen+label%3A%22good+first+issue%22)
   name the file and the acceptance criteria. Comment on one to claim it.
-- Questions and ideas go to [Discussions](https://github.com/pgm1207/WallForge/discussions), bugs to issues.
+- Questions and ideas go to [Discussions](https://github.com/pablogonz12/WallForge/discussions), bugs to issues.
 - Testing on a compositor or GPU you have, and reporting what you see, is a real contribution.
 
 ## Quick check before a pull request

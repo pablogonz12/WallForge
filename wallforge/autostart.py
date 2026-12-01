@@ -55,7 +55,7 @@ def _quote(a: str) -> str:
 
 def unit_text() -> str:
     return ("[Unit]\nDescription=WallForge live wallpapers (session daemon)\n"
-            "Documentation=https://github.com/pgm1207/WallForge\n"
+            "Documentation=https://github.com/pablogonz12/WallForge\n"
             "PartOf=graphical-session.target\nAfter=graphical-session.target\n\n"
             "[Service]\nType=simple\n"
             f"ExecStart={' '.join(_quote(a) for a in daemon_cmd())}\n"
