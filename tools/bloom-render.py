@@ -52,6 +52,9 @@ def main():
         assert off.tobytes() == zero.tobytes() == high.tobytes(), "disabled/zero/threshold-one changed"
         for image in (off, on, weak, high, zero):
             assert image.getchannel("A").getextrema() == (255, 255), "screenshot alpha must be opaque"
+        # The bright object stays in the same place; bloom is intentionally
+        # allowed to spill into empty pixels above it.
+        for image in (off, high, zero):
             assert image.getpixel((32, 44))[0] > 240 and image.getpixel((32, 20))[0] == 0, "scene flipped vertically"
         assert off.getpixel((22, 44)) == (0, 0, 0, 255), "expected a dark neighbor"
         assert on.getpixel((22, 44))[0] > weak.getpixel((22, 44))[0] > 0, "glow or strength ineffective"

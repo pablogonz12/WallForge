@@ -21,6 +21,23 @@ class PlaybackControlsTest(unittest.TestCase):
         return library.Item(id="fixture", dir=Path("/nonexistent/wallforge-fixture"),
                             title="Fixture", type=kind, preview=None)
 
+    def test_battery_reduction_disables_bloom_but_not_hdr_tonemap(self):
+        self.cfg.data["engine"]["reduce_on_battery"] = True
+        with mock.patch.object(engine.paths, "find_render", return_value=Path("/renderer")), \
+                mock.patch.object(engine.paths, "find_assets", return_value=Path("/assets")), \
+                mock.patch.object(engine, "window_mode", return_value=False), \
+                mock.patch.object(engine, "on_battery", return_value=True):
+            args = engine.build_native_args(self.cfg, self.item("scene"), "HDMI")
+        self.assertIn("--disable-bloom", args)
+        self.assertEqual(args[args.index("--scale") + 1], "75")
+        self.cfg.data["engine"]["reduce_on_battery"] = False
+        with mock.patch.object(engine.paths, "find_render", return_value=Path("/renderer")), \
+                mock.patch.object(engine.paths, "find_assets", return_value=Path("/assets")), \
+                mock.patch.object(engine, "window_mode", return_value=False), \
+                mock.patch.object(engine, "on_battery", return_value=True):
+            args = engine.build_native_args(self.cfg, self.item("scene"), "HDMI")
+        self.assertNotIn("--disable-bloom", args)
+
     def test_control_flags_by_renderer(self):
         with (mock.patch.object(engine.paths, "find_render", return_value=Path("/renderer")),
               mock.patch.object(engine.paths, "find_engine", return_value=Path("/legacy")),

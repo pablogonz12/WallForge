@@ -67,7 +67,8 @@ pub fn load(args: &Args) -> Result<(Vfs, Scene), String> {
     let vfs = Vfs::open(&args.bg, args.assets_dir.clone())?;
     let file = proj["file"].as_str().unwrap_or("scene.json").to_string();
     let j = vfs.read_json(&file).or_else(|| vfs.read_json("scene.json")).ok_or_else(|| format!("{file} not found in the wallpaper"))?;
-    let s = scene::parse(&j, &props)?;
+    let mut s = scene::parse(&j, &props)?;
+    if args.disable_bloom { s.bloom = None; }
     Ok((vfs, s))
 }
 

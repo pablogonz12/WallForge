@@ -26,13 +26,58 @@ const BLOOM_VS: &str = "#version 300 es
 out vec2 uv;
 void main(){ vec2 p=vec2(float(gl_VertexID & 1), float(gl_VertexID >> 1)); uv=p; gl_Position=vec4(p*2.0-1.0,0.0,1.0); }";
 const BLOOM_FS: &str = "#version 300 es
-precision highp float; in vec2 uv; out vec4 o; uniform sampler2D t;
+precision highp float; in vec2 uv; out vec4 o; uniform sampler2D t; uniform sampler2D tBloom;
 uniform vec2 stepSize; uniform float threshold; uniform float strength; uniform vec3 tint;
-void main(){ vec4 base=texture(t,uv); vec3 glow=vec3(0.0); float total=0.0;
- for(int y=-3;y<=3;y++) for(int x=-3;x<=3;x++){
-  float w=exp(-float(x*x+y*y)/5.0); vec3 c=texture(t,uv+vec2(float(x),float(y))*stepSize).rgb;
-  float brightness=max(max(c.r,c.g),c.b); glow+=c*max(brightness-threshold,0.0)*w; total+=w;
- } o=vec4(base.rgb+glow/total*strength*tint,base.a); }";
+uniform float hdrToneMap; uniform float useDownsampledBloom;
+void main(){ vec4 base=texture(t,uv); vec3 color=base.rgb;
+ if(strength>0.0001){
+  vec3 glow=vec3(0.0);
+  if(useDownsampledBloom>0.5){
+   glow=texture(tBloom,uv).rgb;
+  } else {
+   // Conservative fallback for devices that reject the downsample buffers.
+   float total=0.0;
+   for(int y=-3;y<=3;y++) for(int x=-3;x<=3;x++){
+    float w=exp(-float(x*x+y*y)/5.0); vec3 c=texture(t,uv+vec2(float(x),float(y))*stepSize).rgb;
+    float brightness=max(max(c.r,c.g),c.b); glow+=c*max(brightness-threshold,0.0)*w; total+=w;
+   }
+   glow/=max(total,0.0001);
+  }
+  color+=glow*strength*tint;
+ }
+ if(hdrToneMap>0.5){
+  // Reinhard compresses out-of-range highlights before the display's SDR output.
+  color=max(color,vec3(0.0));
+  color=color/(vec3(1.0)+color);
+  color=pow(color,vec3(1.0/2.2));
+ }
+ o=vec4(color,base.a);
+}";
+
+// Quarter-resolution extract + two-pass separable Gaussian. Blur buffers are
+// owned by Engine and refreshed on resize, so a full 4K draw avoids a 49-tap
+// filter per output pixel. HDR uses half-float intermediates where supported.
+const BLOOM_PREFILTER_FS: &str = "#version 300 es
+precision highp float; in vec2 uv; out vec4 o;
+uniform sampler2D t; uniform float threshold;
+void main(){
+ vec3 c=texture(t,uv).rgb;
+ float brightness=max(max(c.r,c.g),c.b);
+ o=vec4(c*max(brightness-threshold,0.0),1.0);
+}";
+
+const BLOOM_BLUR_FS: &str = "#version 300 es
+precision highp float; in vec2 uv; out vec4 o;
+uniform sampler2D t; uniform vec2 offset;
+void main(){
+ vec3 c=texture(t,uv).rgb*0.227027;
+ for(int i=1;i<=4;i++){
+  float w=(i==1?0.1945946:i==2?0.1216216:i==3?0.054054:0.016216);
+  vec2 d=offset*float(i);
+  c+=(texture(t,uv+d).rgb+texture(t,uv-d).rgb)*w;
+ }
+ o=vec4(c,1.0);
+}";
 
 #[cfg(test)]
 thread_local! {
@@ -79,30 +124,38 @@ pub fn link(vs: &str, fs: &str) -> Result<u32, String> {
 }
 fn loc(p: u32, n: &str) -> i32 { let Ok(c) = CString::new(n) else { return -1 }; unsafe { gl::GetUniformLocation(p, c.as_ptr()) } }
 
-struct BloomUniforms { texture: i32, step: i32, threshold: i32, strength: i32, tint: i32 }
+struct BloomUniforms {
+    texture: i32, step: i32, threshold: i32, strength: i32, tint: i32, tonemap: i32,
+    blurred: i32, use_downsampled: i32,
+}
 impl BloomUniforms {
     fn new(p: u32) -> Self {
-        Self { texture: loc(p, "t"), step: loc(p, "stepSize"), threshold: loc(p, "threshold"), strength: loc(p, "strength"), tint: loc(p, "tint") }
+        Self { texture: loc(p, "t"), step: loc(p, "stepSize"), threshold: loc(p, "threshold"),
+               strength: loc(p, "strength"), tint: loc(p, "tint"), tonemap: loc(p, "hdrToneMap"),
+               blurred: loc(p, "tBloom"), use_downsampled: loc(p, "useDownsampledBloom") }
     }
 }
 
 #[derive(Clone, Copy)]
-struct Target { tex: u32, fbo: u32, w: i32, h: i32 }
+struct Target { tex: u32, fbo: u32, w: i32, h: i32, hdr: bool }
 impl Target {
-    fn new(w: i32, h: i32) -> Target {
+    fn new(w: i32, h: i32) -> Target { Self::with_format(w, h, false) }
+    fn with_format(w: i32, h: i32, hdr: bool) -> Target {
         unsafe {
             let (mut t, mut f) = (0, 0);
             gl::GenTextures(1, &mut t); gl::BindTexture(gl::TEXTURE_2D, t);
-            gl::TexStorage2D(gl::TEXTURE_2D, 1, gl::RGBA8, w, h);
+            // ES3 supports the texture format, but not every driver permits
+            // rendering to it. Verify framebuffer completeness before use.
+            gl::TexStorage2D(gl::TEXTURE_2D, 1, if hdr { gl::RGBA16F } else { gl::RGBA8 }, w, h);
             for (k, v) in [(gl::TEXTURE_MIN_FILTER, gl::LINEAR), (gl::TEXTURE_MAG_FILTER, gl::LINEAR), (gl::TEXTURE_WRAP_S, gl::CLAMP_TO_EDGE), (gl::TEXTURE_WRAP_T, gl::CLAMP_TO_EDGE)] {
                 gl::TexParameteri(gl::TEXTURE_2D, k, v as i32);
             }
             gl::GenFramebuffers(1, &mut f); gl::BindFramebuffer(gl::FRAMEBUFFER, f);
             gl::FramebufferTexture2D(gl::FRAMEBUFFER, gl::COLOR_ATTACHMENT0, gl::TEXTURE_2D, t, 0);
-            Target { tex: t, fbo: f, w, h }
+            Target { tex: t, fbo: f, w, h, hdr }
         }
     }
-    fn bytes(&self) -> usize { self.w as usize * self.h as usize * 4 }
+    fn bytes(&self) -> usize { self.w as usize * self.h as usize * if self.hdr { 8 } else { 4 } }
     fn complete(&self) -> bool { self.tex != 0 && self.fbo != 0 && unsafe { gl::CheckFramebufferStatus(gl::FRAMEBUFFER) } == gl::FRAMEBUFFER_COMPLETE }
     fn free(&self) { unsafe { gl::DeleteFramebuffers(1, &self.fbo); gl::DeleteTextures(1, &self.tex); } }
 }
@@ -155,8 +208,13 @@ pub struct Engine {
     audio_tried: bool,
     spec: crate::audiocap::Snapshot,
     bloom_prog: u32,
+    bloom_prefilter_prog: u32,
+    bloom_blur_prog: u32,
+    bloom_low: Option<Target>,
+    bloom_ping: Option<Target>,
     bloom_uniforms: Option<BloomUniforms>,
     bloom_suspended: bool,
+    hdr_active: bool,
     context: crate::egl::EGLContext,
     // One owner for uploaded scene textures and effect programs, including failed effect chains.
     // Layers and passes borrow these names; text and particle resources retain their own owners.
@@ -172,7 +230,9 @@ impl Drop for Engine {
             self.parts.destroy();
             unsafe {
                 gl::UseProgram(0);
-                for program in [self.prog, self.bloom_prog] { if program != 0 { gl::DeleteProgram(program); } }
+                for program in [self.prog, self.bloom_prog, self.bloom_prefilter_prog, self.bloom_blur_prog] {
+                    if program != 0 { gl::DeleteProgram(program); }
+                }
                 for texture in [self.white, self.black] { if texture != 0 { gl::DeleteTextures(1, &texture); } }
                 gl::DeleteVertexArrays(1, &self.vao);
                 gl::DeleteBuffers(1, &self.vbo);
@@ -256,8 +316,14 @@ mod bloom_gl_tests {
             let program = e.bloom_prog;
             assert_ne!(program, 0);
             let u = e.bloom_uniforms.as_ref().unwrap();
-            assert!([u.texture, u.step, u.threshold, u.strength, u.tint].iter().all(|&loc| loc >= 0));
+            assert!([u.texture, u.step, u.threshold, u.strength, u.tint, u.blurred, u.use_downsampled]
+                    .iter().all(|&loc| loc >= 0));
             assert_eq!((e.scene_rt.unwrap().w, e.scene_rt.unwrap().h), (64, 64));
+            let (low, ping) = (e.bloom_low.expect("quarter-resolution bloom"), e.bloom_ping.expect("blur ping-pong"));
+            assert_eq!((low.w, low.h, ping.w, ping.h), (16, 16, 16, 16));
+            let (prefilter, blur) = (e.bloom_prefilter_prog, e.bloom_blur_prog);
+            assert_ne!(prefilter, 0);
+            assert_ne!(blur, 0);
             e.draw().unwrap();
             e.resize((32, 48));
             let rt = e.scene_rt.unwrap();
@@ -268,6 +334,12 @@ mod bloom_gl_tests {
             assert_eq!(gl::IsFramebuffer(rt.fbo), gl::FALSE);
             assert_eq!(gl::IsTexture(rt.tex), gl::FALSE);
             assert_eq!(gl::IsProgram(program), gl::FALSE);
+            assert_eq!(gl::IsFramebuffer(low.fbo), gl::FALSE);
+            assert_eq!(gl::IsFramebuffer(ping.fbo), gl::FALSE);
+            assert_eq!(gl::IsTexture(low.tex), gl::FALSE);
+            assert_eq!(gl::IsTexture(ping.tex), gl::FALSE);
+            assert_eq!(gl::IsProgram(prefilter), gl::FALSE);
+            assert_eq!(gl::IsProgram(blur), gl::FALSE);
 
             let files: Vec<(&str, Vec<u8>)> = [
                 ("models/solid.json", r#"{"material":"materials/solid.json"}"#),
@@ -332,6 +404,8 @@ mod bloom_gl_tests {
             assert!(constrained.notes.iter().any(|n| n.contains("disabling bloom and retrying")));
             constrained.set_screen((32, 32));
             assert!(constrained.scene_rt.is_some() && constrained.main_rt.is_none());
+            assert!(constrained.bloom_low.is_some() && constrained.bloom_ping.is_some(),
+                    "recovering from presentation FBO failure must restore bloom buffers");
             constrained.draw().unwrap();
             drop(constrained);
 
@@ -355,6 +429,40 @@ mod bloom_gl_tests {
             drop(required);
             assert_eq!(gl::IsFramebuffer(main.fbo), gl::FALSE);
             assert_eq!(gl::IsTexture(main.tex), gl::FALSE);
+            // A non-bloom HDR scene must still render into a half-float target
+            // and tone-map it to the ordinary SDR output. Unsupported drivers
+            // must downgrade explicitly, not produce a black wallpaper.
+            let hdr_scene = scene::parse(&serde_json::json!({
+                "general": {"orthogonalprojection":{"width":64,"height":64},
+                            "hdr":true, "clearcolor":"0.8 0.1 0.05"},
+                "objects":[]
+            }), &scene::Props::default()).unwrap();
+            let vfs = Vfs { pkg:None, dir:std::path::PathBuf::new(), assets:None };
+            let mut hdr = Engine::new(vfs, hdr_scene, (64,64), Scaling::Fit).unwrap();
+            let frame = hdr.scene_rt.unwrap();
+            assert_eq!(frame.bytes(), 64*64*if frame.hdr {8} else {4});
+            if frame.hdr {
+                assert!(hdr.hdr_active, "float framebuffer must enable tone map");
+            } else {
+                assert!(!hdr.hdr_active);
+                assert!(hdr.notes.iter().any(|line| line.contains("HDR framebuffer unavailable")));
+            }
+            assert_ne!(hdr.bloom_prog,0, "HDR-only scene needs a tone-map shader");
+            assert!(hdr.bloom_uniforms.as_ref().unwrap().tonemap>=0);
+            hdr.draw().unwrap();
+            gl::BindFramebuffer(gl::FRAMEBUFFER,0);
+            let mut image=vec![0u8;64*64*4];
+            gl::ReadPixels(0,0,64,64,gl::RGBA,gl::UNSIGNED_BYTE,image.as_mut_ptr().cast());
+            let (r,g,b)=(image[0],image[1],image[2]);
+            assert!(r>g && g>b && b>0, "invalid HDR color conversion: {r},{g},{b}");
+            assert_eq!(gl::GetError(),gl::NO_ERROR);
+            hdr.resize((32,32));
+            let second=hdr.scene_rt.unwrap();
+            assert_eq!(second.hdr,frame.hdr);
+            hdr.draw().unwrap();
+            drop(hdr);
+            assert_eq!(gl::IsTexture(second.tex),gl::FALSE);
+            assert_eq!(gl::IsFramebuffer(second.fbo),gl::FALSE);
             verify_scene_resource_lifetime();
             crate::video::verify_embedded_pause();
             eglMakeCurrent(d, null, null, null);
@@ -428,14 +536,26 @@ impl Engine {
         let mut e = Engine { layers: vec![], prog, u_mvp: loc(prog, "mvp"), u_size: loc(prog, "size"), u_tint: loc(prog, "tint"), u_pm: loc(prog, "pm"), u_flip: loc(prog, "flip"), u_uvs: loc(prog, "uvs"), u_uvo: loc(prog, "uvo"),
             vao, vbo, view: scene::ident(), clear: scene.clear, scene_wh: (scene.width, scene.height), animated: false, audio_dirty: false, vram: 0, notes: vec![], scene_rt: None, white: 0, black: 0,
             out, screen: out, main_rt: None, scaling, vfs, scene, shader_cache: HashMap::new(), t0: std::time::Instant::now(), time_override: None, videos: vec![], texts: vec![], parts: Default::default(), prov: HashMap::new(), frame_state: vec![], frame_tex: vec![], frame_pre: vec![],
-            audio: None, audio_tried: false, spec: crate::audiocap::Snapshot::ZERO, bloom_prog: 0, bloom_uniforms: None, bloom_suspended: false,
-            context: unsafe { crate::egl::eglGetCurrentContext() }, owned_textures: HashSet::new(), owned_programs: HashSet::new() };
-        if e.scene.bloom.is_some() {
+            audio: None, audio_tried: false, spec: crate::audiocap::Snapshot::ZERO, bloom_prog: 0,
+            bloom_prefilter_prog: 0, bloom_blur_prog: 0, bloom_low: None, bloom_ping: None,
+            bloom_uniforms: None, bloom_suspended: false,
+            hdr_active: false, context: unsafe { crate::egl::eglGetCurrentContext() }, owned_textures: HashSet::new(), owned_programs: HashSet::new() };
+        if e.scene.bloom.is_some() || e.scene.hdr {
             #[cfg(test)]
             let fs = if FAIL_BLOOM_SHADER.with(|v| v.get()) { "invalid shader" } else { BLOOM_FS };
             #[cfg(not(test))]
             let fs = BLOOM_FS;
-            match link(BLOOM_VS, fs) { Ok(p) => { e.bloom_prog = p; e.bloom_uniforms = Some(BloomUniforms::new(p)); }, Err(err) => e.note(format!("note: bloom unavailable ({err}); drawing without bloom")) }
+            match link(BLOOM_VS, fs) { Ok(p) => { e.bloom_prog = p; e.bloom_uniforms = Some(BloomUniforms::new(p)); }, Err(err) => e.note(format!("note: bloom unavailable (tonemap also unavailable: {err}); drawing without bloom")) }
+        }
+        if e.bloom_prog != 0 && e.scene.bloom.is_some() {
+            match link(BLOOM_VS, BLOOM_PREFILTER_FS) {
+                Ok(p) => e.bloom_prefilter_prog = p,
+                Err(err) => e.note(format!("note: bloom prefilter unavailable ({err}); using direct fallback")),
+            }
+            match link(BLOOM_VS, BLOOM_BLUR_FS) {
+                Ok(p) => e.bloom_blur_prog = p,
+                Err(err) => e.note(format!("note: bloom blur unavailable ({err}); using direct fallback")),
+            }
         }
         e.rebuild();
         Ok(e)
@@ -464,6 +584,7 @@ impl Engine {
             if let Some(rt) = self.main_rt.take() { rt.free(); }
             self.bloom_suspended = false;
             self.allocate_scene_target();
+            self.allocate_bloom_targets();
         }
     }
 
@@ -501,13 +622,83 @@ impl Engine {
 
     fn note(&mut self, s: String) { eprintln!("wallforge-render: {s}"); self.notes.push(s); }
 
+    fn allocate_bloom_targets(&mut self) {
+        if self.scene.bloom.is_none() || self.scene_rt.is_none()
+            || self.bloom_prog == 0 || self.bloom_prefilter_prog == 0 || self.bloom_blur_prog == 0 {
+            return;
+        }
+        let (w, h) = ((self.out.0 / 4).max(1), (self.out.1 / 4).max(1));
+        let low = Target::with_format(w, h, self.hdr_active);
+        let ok_low = low.complete();
+        let ping = Target::with_format(w, h, self.hdr_active);
+        let ok_ping = ping.complete();
+        if !ok_low || !ok_ping {
+            low.free(); ping.free();
+            unsafe { gl::GetError(); }
+            self.note("note: bloom downsample targets unavailable; using direct bloom fallback".into());
+            return;
+        }
+        self.vram += low.bytes() + ping.bytes();
+        self.bloom_low = Some(low);
+        self.bloom_ping = Some(ping);
+    }
+
+    /// Extract highlights at quarter resolution, then blur horizontally and
+    /// vertically. All passes target private framebuffers; the compositor
+    /// surface is not replaced until the final compositing draw.
+    fn downsampled_bloom(&self, source: u32, threshold: f32) -> Option<u32> {
+        let (low, ping) = (self.bloom_low?, self.bloom_ping?);
+        unsafe {
+            gl::Disable(gl::BLEND);
+            gl::BindVertexArray(self.vao);
+            gl::ActiveTexture(gl::TEXTURE0);
+            gl::BindTexture(gl::TEXTURE_2D, source);
+            gl::BindFramebuffer(gl::FRAMEBUFFER, low.fbo);
+            gl::Viewport(0, 0, low.w, low.h);
+            gl::UseProgram(self.bloom_prefilter_prog);
+            gl::Uniform1i(loc(self.bloom_prefilter_prog, "t"), 0);
+            gl::Uniform1f(loc(self.bloom_prefilter_prog, "threshold"), threshold);
+            gl::DrawArrays(gl::TRIANGLE_STRIP, 0, 4);
+
+            gl::UseProgram(self.bloom_blur_prog);
+            gl::Uniform1i(loc(self.bloom_blur_prog, "t"), 0);
+            gl::ActiveTexture(gl::TEXTURE0);
+            gl::BindTexture(gl::TEXTURE_2D, low.tex);
+            gl::BindFramebuffer(gl::FRAMEBUFFER, ping.fbo);
+            gl::Uniform2f(loc(self.bloom_blur_prog, "offset"), 1.0 / low.w as f32, 0.0);
+            gl::DrawArrays(gl::TRIANGLE_STRIP, 0, 4);
+
+            gl::BindTexture(gl::TEXTURE_2D, ping.tex);
+            gl::BindFramebuffer(gl::FRAMEBUFFER, low.fbo);
+            gl::Uniform2f(loc(self.bloom_blur_prog, "offset"), 0.0, 1.0 / low.h as f32);
+            gl::DrawArrays(gl::TRIANGLE_STRIP, 0, 4);
+        }
+        Some(low.tex)
+    }
+
     fn allocate_scene_target(&mut self) {
-        let rt = Target::new(self.out.0.max(1), self.out.1.max(1));
+        // A half-float source needs the final SDR tone-map shader. If its
+        // program failed to compile, use the normal LDR source instead.
+        let want_hdr = self.scene.hdr && self.bloom_prog != 0;
+        if self.scene.hdr && !want_hdr {
+            self.note("note: HDR tonemap unavailable; rendering with an LDR target".into());
+        }
+        let mut rt = Target::with_format(self.out.0.max(1), self.out.1.max(1), want_hdr);
+        self.hdr_active = false;
+        if want_hdr && !rt.complete() {
+            // A rejected half-float color attachment must not prevent the
+            // wallpaper from rendering. Explicitly record the fidelity loss.
+            rt.free();
+            unsafe { gl::GetError(); } // discard GL_INVALID_ENUM on unsupported implementations
+            self.note("note: HDR framebuffer unavailable; falling back to LDR rendering".into());
+            rt = Target::new(self.out.0.max(1), self.out.1.max(1));
+        }
         #[cfg(test)]
         if FAIL_SCENE_FBO.with(|v| v.get()) { unsafe {
             gl::FramebufferTexture2D(gl::FRAMEBUFFER, gl::COLOR_ATTACHMENT0, gl::TEXTURE_2D, 0, 0);
         } }
         if rt.complete() {
+            self.hdr_active = rt.hdr;
             self.vram += rt.bytes(); self.scene_rt = Some(rt);
         } else {
             rt.free();
@@ -529,6 +720,9 @@ impl Engine {
             }
         }
         if let Some(rt) = self.scene_rt.take() { rt.free(); }
+        if let Some(rt) = self.bloom_low.take() { rt.free(); }
+        if let Some(rt) = self.bloom_ping.take() { rt.free(); }
+        self.hdr_active = false;
         // Stop decode workers before deleting the textures they feed.
         self.videos.clear(); self.texts.clear(); self.layers.clear(); self.parts.clear();
         unsafe {
@@ -630,8 +824,9 @@ impl Engine {
             self.layers.push(layer);
             if matches!(o.kind, Kind::Image { .. }) { self.prov.insert(o.id, li); }
         }
-        if self.layers.iter().any(|l| l.full) || self.bloom_prog != 0 {
+        if self.layers.iter().any(|l| l.full) || self.bloom_prog != 0 || self.scene.hdr {
             self.allocate_scene_target();
+            self.allocate_bloom_targets();
         }
         for (k, t) in cache { if let Some(t) = t { if std::env::var("WF_DBG").is_ok() { eprintln!("vram: cached {k} {:.1} MiB {}x{}", t.bytes as f64 / 1048576.0, t.w, t.h); } self.vram += t.bytes; } }
         let mut missing: Vec<String> = vec![];
@@ -926,8 +1121,11 @@ impl Engine {
                         let bloom_rt = self.scene_rt.take().unwrap();
                         self.vram = self.vram.saturating_sub(bloom_rt.bytes());
                         bloom_rt.free();
+                        if let Some(buf) = self.bloom_low.take() { self.vram = self.vram.saturating_sub(buf.bytes()); buf.free(); }
+                        if let Some(buf) = self.bloom_ping.take() { self.vram = self.vram.saturating_sub(buf.bytes()); buf.free(); }
                         self.bloom_suspended = true;
-                        self.note("note: presentation framebuffer unavailable; disabling bloom and retrying".into());
+                        self.hdr_active = false;
+                        self.note("note: presentation framebuffer unavailable; disabling bloom and retrying (HDR also disabled)".into());
                         rt = Target::new(self.out.0.max(1), self.out.1.max(1));
                     }
                     if !rt.complete() {
@@ -987,12 +1185,17 @@ impl Engine {
             }
         }
         self.draw_parts(self.layers.len(), rt_fbo);
+        let blurred = self.scene_rt.and_then(|rt| {
+            self.scene.bloom.and_then(|bloom| self.downsampled_bloom(rt.tex, bloom.threshold))
+        });
         if let Some(rt) = &self.scene_rt {
             unsafe {
                 gl::BindFramebuffer(gl::FRAMEBUFFER, main_fbo);
                 gl::Viewport(0, 0, self.out.0, self.out.1);
                 gl::Disable(gl::BLEND);
-                if let (Some(b), Some(u)) = (self.scene.bloom, &self.bloom_uniforms) {
+                if let Some(u) = &self.bloom_uniforms {
+                    let b = self.scene.bloom.unwrap_or(scene::Bloom {
+                        strength: 0.0, threshold: 1.0, tint: [1.0; 3] });
                     let p = self.bloom_prog;
                     gl::UseProgram(p);
                     gl::Uniform1i(u.texture, 0);
@@ -1000,8 +1203,14 @@ impl Engine {
                     gl::Uniform1f(u.threshold, b.threshold);
                     gl::Uniform1f(u.strength, b.strength);
                     gl::Uniform3f(u.tint, b.tint[0], b.tint[1], b.tint[2]);
+                    gl::Uniform1f(u.tonemap, if self.hdr_active { 1.0 } else { 0.0 });
+                    gl::Uniform1f(u.use_downsampled, if blurred.is_some() { 1.0 } else { 0.0 });
+                    gl::Uniform1i(u.blurred, 1);
+                    gl::ActiveTexture(gl::TEXTURE1); gl::BindTexture(gl::TEXTURE_2D, blurred.unwrap_or(0));
                     gl::ActiveTexture(gl::TEXTURE0); gl::BindTexture(gl::TEXTURE_2D, rt.tex);
                     gl::DrawArrays(gl::TRIANGLE_STRIP, 0, 4);
+                    gl::ActiveTexture(gl::TEXTURE1); gl::BindTexture(gl::TEXTURE_2D, 0);
+                    gl::ActiveTexture(gl::TEXTURE0);
                 } else {
                 gl::UseProgram(self.prog);
                 gl::UniformMatrix4fv(self.u_mvp, 1, gl::FALSE, scene::ident().as_ptr());
