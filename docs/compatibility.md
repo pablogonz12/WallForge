@@ -55,7 +55,7 @@ affected. See [Flatpak limitations](../packaging/flatpak/README.md).
 | Property-bound visibility | Yes for plain bindings and simple show/hide scripts |
 | SceneScript (general scripting) | No. Scripted motion and logic stay at their starting state |
 | Audio-reactive effects and visualisers | Yes: the system's audio output is captured (PipeWire/PulseAudio monitor) and fed to the spectrum uniforms. Only started when a wallpaper's shaders ask for it; switch it off in Settings |
-| Sound layers | No |
+| Sound layers | Disabled in normal app/daemon. Experimental CLI opt-in: visible loop/single and bounded random playlists (up to 8 sources), with approximate random timing; SceneScript-triggered and nonrandom multi-file modes unsupported |
 | Camera parallax, mouse interaction, cursor effects | No. Camera framing itself comes from the scene's orthographic projection and is matched; wallpapers whose previews are close-up crops (for example maps meant to span two monitors) show the same centre region Wallpaper Engine shows on one screen |
 | Camera shake, camera paths | No |
 | Puppet warp animation (bone-animated characters) | No; such layers are reported as unsupported |

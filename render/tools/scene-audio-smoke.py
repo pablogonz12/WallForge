@@ -201,6 +201,43 @@ with tempfile.TemporaryDirectory(prefix="wf-sound-wayland-") as t:
         renderer.terminate();renderer.wait(timeout=5)
         print("SINGLE_SOUND_DRAIN_PASSED",flush=True)
 
+        # Random sound playlists must restart after bounded silence periods
+        # and must not terminate the helper when the first clip ends.
+        random_scene = root/"random"
+        (random_scene/"sounds").mkdir(parents=True)
+        (random_scene/"project.json").write_text(json.dumps({"type":"scene","file":"scene.json"}))
+        (random_scene/"scene.json").write_text(json.dumps({
+            "general":{"orthogonalprojection":{"width":640,"height":480}},
+            "objects":[{"id":8,"name":"random-playlist",
+                        "sound":["sounds/a.wav","sounds/b.wav"],
+                        "playbackmode":"random","mintime":0.35,"maxtime":0.35}]
+        }))
+        for name, freq in (("a",330),("b",660)):
+            with wave.open(str(random_scene/"sounds"/(name+".wav")),"wb") as wav:
+                wav.setnchannels(1)
+                wav.setsampwidth(2)
+                wav.setframerate(48000)
+                count=7200
+                wav.writeframes(struct.pack("<"+"h"*count,*(
+                    int(13000*math.sin(2*math.pi*freq*i/48000)) for i in range(count))))
+        renderer,ready=start_renderer(bg=random_scene)
+        deadline=time.monotonic()+12
+        while not ready.exists():
+            if time.monotonic()>deadline:raise RuntimeError("random renderer did not present")
+            if renderer.poll() is not None:raise RuntimeError("random renderer exited")
+            time.sleep(.05)
+        random_start=time.monotonic()
+        stage("random_playlist",4)
+        values=[r for t,r,n in events if random_start+.35<t<time.monotonic()-.1]
+        print("RANDOM_PLAYLIST_RMS",{"blocks":len(values),
+              "min":min(values,default=None),"max":max(values,default=None)},flush=True)
+        assert renderer.poll() is None,"random sound ended renderer after first clip"
+        assert values and max(values)>1000,"random playlist never played"
+        assert any(r<250 for r in values),"random intervals never produced silence"
+        renderer.terminate()
+        renderer.wait(timeout=5)
+        print("RANDOM_SOUND_PLAYLIST_PASSED",flush=True)
+
         def lingering_helper():
             # Only verify helpers proven to be children of the renderers this
             # test launched. A different user's unrelated scene-audio helper
