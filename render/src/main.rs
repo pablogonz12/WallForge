@@ -80,6 +80,7 @@ struct Args {
     window: bool,
     duration: Option<f64>,
     force_sw: bool,
+    disable_bloom: bool,
     volume: u32,
     silent: bool,
     check: bool,
@@ -96,13 +97,13 @@ struct Args {
 
 fn usage() -> ! {
     eprintln!("usage: wallforge-render --output NAME --bg <dir|video> [--scaling fill|fit|stretch] [--fps N] \
-               [--scale 25..100] [--hidden] [--layer background|bottom|top|overlay] [--window] [--silent] [--no-audio-processing] [--volume N] [--duration SECS] [--software] [--disable-particles] [--assets-dir DIR] [--set-property key=value]...\n       wallforge-render --check <dir|video>   (probe, print one JSON line, no window)");
+               [--scale 25..100] [--hidden] [--layer background|bottom|top|overlay] [--window] [--silent] [--no-audio-processing] [--volume N] [--duration SECS] [--software] [--disable-particles] [--disable-bloom] [--assets-dir DIR] [--set-property key=value]...\n       wallforge-render --check <dir|video>   (probe, print one JSON line, no window)");
     std::process::exit(2)
 }
 
 fn parse_args() -> Args {
     let mut a = Args { output: String::new(), bg: PathBuf::new(), scaling: Scaling::Fill, fps: 30.0,
-        layer: zwlr_layer_shell_v1::Layer::Background, window: false, duration: None, force_sw: false, volume: 100, silent: false, check: false, assets_dir: None, props: vec![], make_test: None, screenshot: None, ready_file: None, hidden: false, shot_size: (1920, 1080), shot_time: 0.0, scale: 100 };
+        layer: zwlr_layer_shell_v1::Layer::Background, window: false, duration: None, force_sw: false, disable_bloom: false, volume: 100, silent: false, check: false, assets_dir: None, props: vec![], make_test: None, screenshot: None, ready_file: None, hidden: false, shot_size: (1920, 1080), shot_time: 0.0, scale: 100 };
     let mut it = std::env::args().skip(1);
     while let Some(k) = it.next() {
         let mut val = || it.next().unwrap_or_else(|| usage());
@@ -121,6 +122,7 @@ fn parse_args() -> Args {
             "--no-audio-processing" => audiocap::DISABLED.store(true, Ordering::Relaxed),
             "--software" => a.force_sw = true,
             "--disable-particles" => particles::DISABLED.store(true, Ordering::Relaxed),
+            "--disable-bloom" => a.disable_bloom = true,
             "--assets-dir" => a.assets_dir = Some(PathBuf::from(val())),
             "--window" => a.window = true,
             "--ready-file" => a.ready_file = Some(val()),

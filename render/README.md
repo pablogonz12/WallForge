@@ -7,7 +7,7 @@ and **scene** wallpapers. WallForge starts one process per output; it can also b
 wallforge-render --output DP-2 --bg <wallpaper dir | video file> \
   [--scaling fill|fit|stretch] [--fps 30] [--layer background|bottom|top|overlay] [--window] \
   [--silent] [--volume N] [--duration SECS] [--software] \
-  [--assets-dir DIR] [--set-property key=value]... [--disable-particles] [--scale 100]      (scenes)
+  [--assets-dir DIR] [--set-property key=value]... [--disable-particles] [--disable-bloom] [--scale 100]      (scenes)
 wallforge-render --check <wallpaper dir | video file>                           (JSON report, no window)
 wallforge-render --bg DIR --screenshot out.png [--screenshot-size WxH] [--screenshot-time SECS]   (headless)
 ```
@@ -44,6 +44,14 @@ sleep; only effects using `g_Time` redraw every frame.
 Also supported:
 - Render scale (`--scale 25..100`): the scene is drawn into a smaller framebuffer and blitted to the surface with
   linear filtering, so a weak GPU keeps the wallpapers it likes at a lower cost. Effects keep their own resolution.
+  Scene bloom now extracts bright pixels into quarter-resolution targets, uses horizontal and vertical blur passes,
+  then composites onto the original scene. It follows render scale, honours standard strength/threshold/tint,
+  and uses the separate Wallpaper Engine HDR strength/threshold fields when HDR is requested.
+  With `hdr:true`, the scene and blur buffers prefer RGBA16F, then compress out-of-range highlights to SDR
+  using a Reinhard tone map and gamma transform. Drivers lacking a float color attachment fall back to LDR
+  with an explicit log. `--disable-bloom` skips the expensive passes without suppressing HDR tone mapping.
+  WallForge applies this flag when *Reduce quality on battery* is enabled and the battery is discharging.
+  This is a renderer approximation, not pixel-accurate Wallpaper Engine HDR or calibrated HDR monitor output.
 - Particle systems (`particles.rs`): box and sphere emitters, the common initializers and operators, sprite sheets,
   additive and translucent blending, one instanced draw per system, seeded and prewarmed so screenshots are
   repeatable. Trails and ropes are drawn as plain sprites. `--disable-particles` turns them off.
@@ -68,6 +76,8 @@ exit with code 3. The user-facing list is in [`docs/compatibility.md`](../docs/c
 `missing_files`, particle and sound counts). It also includes `capability.status` (`works`, `partial`, `unsupported`) and `capability.reasons`.
 `fully_supported` is false for known omissions including silent sound objects and unsupported particle operators.
 The supported subset of particle operators is inventoried, but this is not a pixel-fidelity guarantee.
+The `hdr_requested` field reports scene intent; runtime floating-FBO support depends on the GPU and
+must be verified by rendering (a rejected half-float attachment logs a fallback warning).
 Exit code 3 continues to mean an unrenderable scene; a renderable scene with omissions exits 0.
 `--make-test-scene DIR` writes a synthetic scene used by the tests.
 

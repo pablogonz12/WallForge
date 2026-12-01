@@ -229,6 +229,10 @@ def build_native_args(cfg, item: library.Item, output: str, overrides: dict | No
             a += ["--assets-dir", str(a_dir)]
         if e.get("disable_particles"):
             a.append("--disable-particles")
+        # The existing battery-saving setting reduces render scale and can
+        # skip the expensive bloom chain without disabling HDR tone mapping.
+        if e.get("reduce_on_battery", True) and on_battery():
+            a.append("--disable-bloom")
         if e.get("no_audio_processing"):
             a.append("--no-audio-processing")
         for k, v in vals.items():

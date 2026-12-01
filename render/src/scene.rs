@@ -139,6 +139,9 @@ pub struct Obj {
 
 pub struct Scene {
     pub width: f32, pub height: f32, pub clear: [f32; 3],
+    /// Requests a half-float scene framebuffer and SDR tone mapping. Runtime may
+    /// downgrade to RGBA8 if the driver rejects color attachments of RGBA16F.
+    pub hdr: bool,
     pub bloom: Option<Bloom>,
     pub objects: Vec<Obj>,
     /// Layers hidden with `visible: false`. Not composited, but their render targets can be sampled by other
@@ -154,10 +157,20 @@ pub struct Bloom { pub strength: f32, pub threshold: f32, pub tint: [f32; 3] }
 fn bloom(g: &Value, props: &Props) -> Option<Bloom> {
     if !props.boolean(g.get("bloom"), false) { return None; }
     let number = |key: &str, default: f32| props.floats(g.get(key)).and_then(|v| v.first().copied()).filter(|x| x.is_finite()).unwrap_or(default);
-    let strength = number("bloomstrength", 0.0).clamp(0.0, 16.0);
+    let hdr = props.boolean(g.get("hdr"), false);
+    let strength = if hdr {
+        number("bloomhdrstrength", number("bloomstrength", 0.0))
+    } else {
+        number("bloomstrength", 0.0)
+    }.clamp(0.0, 16.0);
     if strength == 0.0 { return None; }
     let tint = v3(props.floats(g.get("bloomtint")), [1.0; 3]).map(|v| if v.is_finite() { v.clamp(0.0, 1.0) } else { 1.0 });
-    Some(Bloom { strength, threshold: number("bloomthreshold", 1.0).clamp(0.0, 1.0), tint })
+    let threshold = if hdr {
+        number("bloomhdrthreshold", number("bloomthreshold", 1.0)).clamp(0.0, 16.0)
+    } else {
+        number("bloomthreshold", 1.0).clamp(0.0, 1.0)
+    };
+    Some(Bloom { strength, threshold, tint })
 }
 
 #[cfg(test)]
@@ -238,7 +251,8 @@ pub fn parse(j: &Value, props: &Props) -> Result<Scene, String> {
     }
     // auto projection (GIF-template scenes: width/height null): the scene is as large as its biggest sized layer
     if auto_size { if let Some(sz) = objects.iter().filter(|o| matches!(o.kind, Kind::Image { .. })).filter_map(|o| o.size.map(|s| [s[0] * o.scale[0].abs(), s[1] * o.scale[1].abs()])).max_by(|a, b| (a[0] * a[1]).total_cmp(&(b[0] * b[1]))) { if sz[0] > 0.0 && sz[1] > 0.0 { width = sz[0]; height = sz[1]; } } }
-    Ok(Scene { width, height, clear, bloom: bloom(g, props), objects, hidden: hidden_objs, fatal, warnings })
+    Ok(Scene { width, height, clear, hdr: props.boolean(g.get("hdr"), false),
+               bloom: bloom(g, props), objects, hidden: hidden_objs, fatal, warnings })
 }
 
 // ---------------- model / material ----------------
@@ -383,7 +397,8 @@ pub fn report(vfs: &Vfs, s: &Scene) -> Value {
     json!({"ok": true, "type": "scene", "width": s.width, "height": s.height, "layers": s.objects.len(), "images": images,
         "effects": effects, "particles": particles, "sounds": sounds, "lights": lights,
         "missing_files": missing, "unsupported": unsupported, "unsupported_layers": unsupported_layers, "unsupported_effects": unsupported_effects, "warnings": s.warnings,
-        "supported": ok, "fully_supported": full, "capability": {"status": status, "reasons": gaps},
+        "supported": ok, "fully_supported": full, "hdr_requested": s.hdr,
+        "capability": {"status": status, "reasons": gaps},
         "stage2_pending": {"particles": particles, "sounds": sounds, "lights": lights}})
 }
 use serde_json::json;
@@ -453,6 +468,33 @@ mod tests {
             assert_eq!(result["capability"]["status"], "partial", "{result}");
             assert_eq!(result["fully_supported"], false);
         }
+    }
+
+    #[test]
+    fn hdr_bloom_uses_its_separate_exposure_parameters() {
+        let props=Props::default();
+        let b=bloom(&json!({"hdr":true,"bloom":true,"bloomstrength":1,"bloomthreshold":0.2,
+                            "bloomhdrstrength":4,"bloomhdrthreshold":2}),&props).unwrap();
+        assert_eq!(b.strength,4.0);
+        assert_eq!(b.threshold,2.0);
+        let ldr=bloom(&json!({"hdr":false,"bloom":true,"bloomstrength":1,"bloomthreshold":0.2,
+                              "bloomhdrstrength":4,"bloomhdrthreshold":2}),&props).unwrap();
+        assert_eq!(ldr.strength,1.0);
+        assert!((ldr.threshold-0.2).abs()<0.0001);
+    }
+
+    #[test]
+    fn hdr_request_can_be_bound_to_user_setting() {
+        let project = json!({"general":{"properties":{"hdr":{"value":true}}}});
+        let props = Props::load(&project, &[]);
+        let hdr_scene = json!({"general":{"orthogonalprojection":{"width":64,"height":64},
+                              "hdr":{"user":"hdr","value":false}},"objects":[]});
+        let scene = parse(&hdr_scene, &props).unwrap();
+        assert!(scene.hdr);
+        let props = Props::load(&project, &[("hdr".into(), "false".into())]);
+        assert!(!parse(&hdr_scene, &props).unwrap().hdr);
+        assert!(!parse(&json!({"general":{"orthogonalprojection":{}},"objects":[]}),
+                       &Props::default()).unwrap().hdr);
     }
 
     #[test]

@@ -47,8 +47,8 @@ not listed here, please [report it](troubleshooting.md#reporting-a-wallpaper-tha
 | Camera shake, camera paths | No |
 | Puppet warp animation (bone-animated characters) | No; such layers are reported as unsupported |
 | Lighting, reflections, 3D models | No |
-| Standard scene bloom | Approximate LDR glow; enable, strength, threshold and tint supported; no external assets required |
-| HDR post-processing | No |
+| Standard scene bloom | Approximate, quarter-resolution highlight prefilter, two separable blur passes and original-frame composite. Enable, strength, threshold and tint are supported, with a direct-shader fallback; not exact WE visual fidelity |
+| HDR post-processing | RGBA16F scene/blur buffers where driver permits; SDR Reinhard tone mapping, separate HDR bloom strength and threshold. Falls back to LDR with a runtime warning; no HDR10/monitor metadata or color-managed parity |
 
 "Works" in the app means the wallpaper starts and nothing was skipped. It does not prove the picture is identical to
 Wallpaper Engine. The renderer is tested against a library of real Workshop scenes by comparing each render with the
