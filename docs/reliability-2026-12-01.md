@@ -1,5 +1,9 @@
 # Reliability repair batch: 1 December 2026
 
+This is the original five-commit batch through `ea74ed3`. The later same-day deployment work is recorded in
+[staged installation validation](staging-validation-2026-12-01.md). The remaining-work list below describes the
+state at the end of this original batch, not the later branch head.
+
 ## Scope
 
 Local development branch: `fix/reliability-20261201`.
