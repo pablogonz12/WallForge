@@ -83,6 +83,55 @@ class MalformedProjectTest(unittest.TestCase):
         [it] = library.scan()
         self.assertEqual(it.preview, d / "preview.png")
 
+    def test_project_json_symlink_outside_library_is_not_loaded(self):
+        target = self.root.parent / "private.json"
+        target.write_text(json.dumps({"type": "video", "title": "Outside"}))
+        d = self.root / "300"
+        d.mkdir()
+        (d / "project.json").symlink_to(target)
+        self.project("100", {"type": "video", "title": "Inside"})
+        self.assertEqual([i.title for i in library.scan()], ["Inside"])
+
+    def test_scene_json_symlink_outside_is_not_read(self):
+        target = self.root.parent / "external-scene.json"
+        target.write_text('{"general":{"orthogonalprojection":{}},"camera":{}}')
+        d = self.project("300", {"type": "scene"})
+        (d / "scene.json").symlink_to(target)
+        self.assertIsNone(library._scene_json(d))
+
+    def test_archive_valid_entry_and_invalid_sizes(self):
+        import struct
+
+        d = self.project("300", {"type": "scene"})
+        scene = json.dumps({"general": {"orthogonalprojection": {"width": 1920, "height": 1080}},
+                            "camera": {"center": "0 0 0"}}).encode()
+        name = b"scene.json"
+        header = (struct.pack("<I", 8) + b"PKGV0001" + struct.pack("<I", 1)
+                  + struct.pack("<I", len(name)) + name)
+        pkg = d / "scene.pkg"
+        pkg.write_bytes(header + struct.pack("<II", 0, len(scene)) + scene)
+        self.assertIsInstance(library._scene_json(d), dict)
+        self.assertEqual([i.kind for i in library.scan()], ["scene"])
+        # The archive cannot claim a negative-sized JSON region or a huge table
+        # that does not actually fit in the file.
+        pkg.write_bytes(header + struct.pack("<II", 0, 0xFFFFFFFF) + scene)
+        self.assertIsNone(library._scene_json(d))
+        pkg.write_bytes(struct.pack("<I", 8) + b"PKGV0001" + struct.pack("<I", 900_000))
+        self.assertIsNone(library._scene_json(d))
+        with mock.patch.object(library, "MAX_SCENE_JSON_BYTES", 8):
+            pkg.write_bytes(header + struct.pack("<II", 0, len(scene)) + scene)
+            self.assertIsNone(library._scene_json(d))
+
+    def test_metadata_limits_and_fifo_do_not_block_scan(self):
+        d = self.project("100", {"type": "video", "title": "Good"})
+        with mock.patch.object(library, "MAX_PROJECT_JSON_BYTES", 8):
+            self.assertIsNone(library._load_json(d / "project.json"))
+        if hasattr(os, "mkfifo"):
+            fifo = self.root / "200"
+            fifo.mkdir()
+            os.mkfifo(fifo / "project.json")
+            self.assertEqual([item.title for item in library.scan()], ["Good"])
+
     def test_string_tags_are_not_split_into_letters(self):
         self.project("300", {"type": "video", "tags": "Anime", "title": "T"})
         [it] = library.scan()

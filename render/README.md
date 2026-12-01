@@ -74,6 +74,24 @@ Exit code 3 continues to mean an unrenderable scene; a renderable scene with omi
 Debugging (environment): `WF_MAXFX=n` applies only the first n effects of each layer, `WF_ONLYFX=i` only effect i,
 `WF_PASSN=n` only the first n passes of an effect, `WF_DUMP_ALL=dir` writes every translated shader to a folder.
 
+## Scene asset file safety
+
+The scene VFS searches package entries, the wallpaper folder and, when configured, the Wallpaper Engine assets
+folder. Loose disk assets are opened as regular files relative to an open directory descriptor, without following
+symlinks supplied inside either tree. Both exact and case-insensitive lookups enforce the same restriction. The
+**configured root itself** may be a symlink, as with a Steam library stored on another disk. A symlink **inside**
+the wallpaper or assets folder is deliberately not followed, even if it points back inside the folder. Use a
+regular file in that case. Non-regular files such as named pipes are also rejected, and existence checks do not
+read or allocate their contents. The scene.pkg/gifscene.pkg entry point follows the same rules.
+
+This confines named loose assets against symlink traversal and prevents blocking on a named pipe. It is not a
+general sandbox for untrusted wallpapers, custom WebKit content, shaders, decoders or other renderer inputs.
+The renderer still loads entire package archives into memory and does not impose a package-size quota.
+
+The Python library scanner separately refuses symlinked or non-regular project/scene metadata. To avoid hanging
+library refreshes on malformed content, it limits project JSON to 8 MiB, embedded scene JSON to 64 MiB and
+package indexes to 100,000 entries. These are library-inspection limits, not renderer package limits.
+
 ## Tools
 - `tools/batch.py` uses the same structured `--check` report to classify each generated screenshot (works / partial / unsupported / fails); runtime skipped effects also downgrade works to partial.
 - `tools/compare.py` builds contact sheets: render before, render after and the wallpaper's own preview.
