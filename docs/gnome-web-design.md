@@ -45,7 +45,10 @@ GTK window without a Shell extension would put that window above the desktop.
 On an isolated GNOME Shell 51 Wayland session, apply one HTML/CSS animation,
 one WebGL/canvas wallpaper and one wallpaper with embedded video to the desktop.
 Capture frames before/after at least ten seconds of animation, during overview
-and after workspace/monitor switching, then test pause, stop, repeat apply,
+and after workspace/monitor switching. Also compare each rendered wallpaper
+against that wallpaper's own supplied preview (with documented animation
+phase / cropping tolerances), not merely against a blank desktop, before
+claiming image fidelity. Then test pause, stop, repeat apply,
 mute and multi-output disconnect/reconnect. Check that no wallpaper appears
 as a normal task/window and that GNOME does not crash when WebKit exits abruptly.
 
