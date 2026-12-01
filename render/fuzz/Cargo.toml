@@ -1,0 +1,27 @@
+[package]
+name = "wallforge-render-fuzz"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+serde_json = "1"
+libc = "0.2"
+
+[[bin]]
+name = "pkg"
+path = "fuzz_targets/pkg.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "json"
+path = "fuzz_targets/json.rs"
+test = false
+doc = false
+bench = false
