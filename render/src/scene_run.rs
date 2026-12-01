@@ -208,9 +208,12 @@ pub fn run(args: Args) {
             eprintln!("wallforge-render: surface {}x{} logical -> {}x{} physical", app.size.0, app.size.1, w, h);
             dirty = true;
         }
+        engine.poll_audio();
         if engine.text_tick() { dirty = true; }
         if was_hidden && !crate::HIDDEN.load(Ordering::SeqCst) { was_hidden = false; app.cb_ready = true; dirty = true; }
         let paused = crate::PAUSED.load(Ordering::SeqCst);
+        let hidden = crate::HIDDEN.load(Ordering::SeqCst);
+        engine.set_paused(paused || hidden);
         if paused { app.cb_ready = false; was_paused = true; }
         else if was_paused { was_paused = false; app.cb_ready = true; dirty = true; next_due = Instant::now(); }
         let now = Instant::now();
@@ -229,13 +232,15 @@ pub fn run(args: Args) {
                 } else { was_hidden = true; }
                 app.cb_ready = false;
                 dirty = false;
+                engine.audio_dirty = false;
                 next_due = if next_due + period < now { now + period } else { next_due + period };
             } else { dirty = true; }
         }
         if let Err(e) = conn.flush() { eprintln!("wallforge-render: lost connection to the compositor ({e}); exiting"); break; }
         if let Some(guard) = queue.prepare_read() {
             let mut fds = [libc::pollfd { fd: std::os::fd::AsRawFd::as_raw_fd(&guard.connection_fd()), events: libc::POLLIN, revents: 0 },
-                           libc::pollfd { fd: sig_pipe[0], events: libc::POLLIN, revents: 0 }];
+                           libc::pollfd { fd: sig_pipe[0], events: libc::POLLIN, revents: 0 },
+                           libc::pollfd { fd: if paused || hidden { -1 } else { engine.audio_fd() }, events: libc::POLLIN, revents: 0 }];
             let now = Instant::now();
             let mut deadline: Option<Instant> = None;
             if !paused && app.cb_ready {
@@ -251,7 +256,7 @@ pub fn run(args: Args) {
                 None => -1,
                 Some(d) => { let r = d.saturating_duration_since(now); (r.as_micros().div_ceil(1000) as i32).clamp(if r.is_zero() { 0 } else { 1 }, 3_600_000) }
             };
-            let r = unsafe { libc::poll(fds.as_mut_ptr(), 2, timeout_ms) };
+            let r = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, timeout_ms) };
             if r > 0 && fds[1].revents != 0 { let mut junk = [0u8; 16]; unsafe { libc::read(sig_pipe[0], junk.as_mut_ptr() as *mut _, 16); } } // USR1/USR2 wake-ups: drain, or poll() spins
             if r > 0 && fds[0].revents != 0 {
                 if let Err(e) = guard.read() {

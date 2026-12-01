@@ -1,9 +1,10 @@
 //! System-audio capture for audio-reactive scene wallpapers.
 //! Records the default sink's monitor through PipeWire's PulseAudio server (libpulse-simple, blocking
 //! reads on one thread), runs a 1024-point Hann-windowed FFT per channel and publishes 16/32/64-band
-//! spectra. Nothing here touches the render loop: the thread writes a small snapshot that `Engine::tick`
-//! copies under a mutex, and every failure path logs once and leaves the spectrum at zero.
+//! spectra. Changed snapshots wake the host through an eventfd; multiple changes coalesce into the
+//! latest snapshot. The host still limits presentation to its configured frame rate.
 use std::ffi::{c_char, c_int, c_void, CString};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -34,7 +35,7 @@ extern "C" {
 }
 
 /// One frame's worth of normalised (0..1) spectrum, shared with the renderer. Plain data, `Copy`.
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, PartialEq, Debug)]
 pub struct Snapshot {
     pub s16l: [f32; 16], pub s16r: [f32; 16], pub s16a: [f32; 16],
     pub s32l: [f32; 32], pub s32r: [f32; 32], pub s32a: [f32; 32],
@@ -60,14 +61,45 @@ impl Snapshot {
     }
 }
 
-pub struct Capture { sh: Arc<Mutex<Snapshot>>, th: Option<JoinHandle<()>>, stop: Arc<AtomicBool> }
+struct Shared { value: Mutex<Snapshot>, wake: OwnedFd }
+
+impl Shared {
+    fn new() -> Option<Self> {
+        let fd = unsafe { libc::eventfd(0, libc::EFD_NONBLOCK | libc::EFD_CLOEXEC) };
+        if fd < 0 { return None; }
+        Some(Self { value: Mutex::new(Snapshot::ZERO), wake: unsafe { OwnedFd::from_raw_fd(fd) } })
+    }
+    fn publish(&self, snapshot: Snapshot) {
+        if let Ok(mut value) = self.value.lock() {
+            if *value == snapshot { return; }
+            *value = snapshot;
+            let one = 1u64;
+            loop {
+                let result = unsafe { libc::write(self.wake.as_raw_fd(), &one as *const _ as *const c_void, 8) };
+                if result >= 0 || std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted { break; }
+            }
+        }
+    }
+    fn changed(&self) -> Option<Snapshot> {
+        // Serialize notification draining with publication so a wakeup cannot be lost between snapshots.
+        let value = self.value.lock().ok()?;
+        let mut count = 0u64;
+        loop {
+            let result = unsafe { libc::read(self.wake.as_raw_fd(), &mut count as *mut _ as *mut c_void, 8) };
+            if result == 8 { return Some(*value); }
+            if std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted { return None; }
+        }
+    }
+}
+
+pub struct Capture { sh: Arc<Shared>, th: Option<JoinHandle<()>>, stop: Arc<AtomicBool> }
 
 impl Capture {
     /// Starts the monitor-capture thread. Returns None (after one log line) when no Pulse source can
     /// be opened; the caller keeps rendering with a zero spectrum and never retries.
     pub fn start() -> Option<Capture> {
         if DISABLED.load(Ordering::Relaxed) { return None; }
-        let sh = Arc::new(Mutex::new(Snapshot::ZERO));
+        let sh = Arc::new(Shared::new()?);
         let stop = Arc::new(AtomicBool::new(false));
         let (sh2, stop2) = (sh.clone(), stop.clone());
         let th = std::thread::Builder::new().name("audio-capture".into())
@@ -75,7 +107,9 @@ impl Capture {
         Some(Capture { sh, th: Some(th), stop })
     }
 
-    pub fn snapshot(&self) -> Snapshot { self.sh.lock().map(|g| *g).unwrap_or(Snapshot::ZERO) }
+    pub fn snapshot(&self) -> Snapshot { self.sh.value.lock().map(|g| *g).unwrap_or(Snapshot::ZERO) }
+    pub fn changed(&self) -> Option<Snapshot> { self.sh.changed() }
+    pub fn wake_fd(&self) -> i32 { self.sh.wake.as_raw_fd() }
 }
 
 impl Drop for Capture {
@@ -103,7 +137,7 @@ unsafe fn open(dev: &str) -> Result<*mut c_void, c_int> {
     if s.is_null() { Err(err) } else { Ok(s) }
 }
 
-fn run(sh: &Mutex<Snapshot>, stop: &AtomicBool) {
+fn run(sh: &Shared, stop: &AtomicBool) {
     // Prefer PipeWire/Pulse's pseudo-device, then the default sink's monitor; never the microphone.
     let dev = "@DEFAULT_MONITOR@";
     let mut pa = match unsafe { open(dev) } {
@@ -127,8 +161,9 @@ fn run(sh: &Mutex<Snapshot>, stop: &AtomicBool) {
             break;
         }
         an.push(&pcm);
-        if let Ok(mut g) = sh.lock() { *g = an.snapshot(); }
+        sh.publish(an.snapshot());
     }
+    sh.publish(Snapshot::ZERO);
     unsafe { pa_simple_free(pa); }
 }
 
@@ -252,5 +287,38 @@ impl Analyzer {
         s.power = p / 64.0;
         s.avg = a / 64.0;
         s
+    }
+}
+
+#[cfg(test)]
+mod wake_tests {
+    use super::*;
+    fn readable(shared: &Shared) -> bool {
+        let mut fd = libc::pollfd { fd: shared.wake.as_raw_fd(), events: libc::POLLIN, revents: 0 };
+        unsafe { libc::poll(&mut fd, 1, 0) == 1 }
+    }
+    #[test]
+    fn silence_tone_silence_tone_always_wakes_again() {
+        let shared = Shared::new().unwrap();
+        let mut tone = Snapshot::ZERO; tone.s16a[4] = 0.8;
+        shared.publish(Snapshot::ZERO);
+        assert!(!readable(&shared));
+        for snapshot in [tone, Snapshot::ZERO, tone] {
+            shared.publish(snapshot);
+            assert!(readable(&shared));
+            assert_eq!(shared.changed(), Some(snapshot));
+            assert!(!readable(&shared));
+            assert_eq!(shared.changed(), None);
+        }
+    }
+    #[test]
+    fn notifications_coalesce_and_unchanged_spectra_do_not_wake() {
+        let shared = Shared::new().unwrap();
+        let mut last = Snapshot::ZERO;
+        for n in 1..100 { last.power = n as f32; shared.publish(last); }
+        assert_eq!(shared.changed(), Some(last));
+        assert_eq!(shared.changed(), None);
+        shared.publish(last);
+        assert!(!readable(&shared));
     }
 }
