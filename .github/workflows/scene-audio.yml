@@ -55,9 +55,9 @@ jobs:
             pulseaudio --start --exit-idle-time=-1 --log-target=stderr
             pactl load-module module-null-sink sink_name=wf_null >/dev/null
             pactl set-default-sink wf_null
-            cd "$1"
+            cd "$GITHUB_WORKSPACE"
             timeout 100s python3 render/tools/scene-audio-smoke.py
-          ' -- "$GITHUB_WORKSPACE"
+          '
       - name: Keep logs from failed checks
         if: failure()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
