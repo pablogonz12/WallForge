@@ -582,7 +582,7 @@ class Window(Adw.ApplicationWindow):
                     return
         if it.kind == "web":
             if engine.web_missing():
-                self.toasts.add_toast(Adw.Toast(title=f"Web wallpapers need {engine.web_missing()}: install it with your package manager",
+                self.toasts.add_toast(Adw.Toast(title=f"Web wallpapers unavailable: {engine.web_missing()}",
                                                 timeout=8))
                 return
         elif not engine.use_native(self.cfg, it):

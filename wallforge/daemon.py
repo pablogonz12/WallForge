@@ -196,6 +196,7 @@ class Supervisor:
         self.eng, self.now = eng, clock
         self.starts: dict[str, list[float]] = {}  # output -> recent start times
         self.next_try: dict[str, float] = {}
+        self.web_deferred: dict[str, str] = {}  # output -> id blocked by unavailable compositor/runtime
         self.gave_up: dict[str, float] = {}  # output -> retry-after
         self.recreated: dict[str, list[float]] = {}
         self.guard_off: dict[str, float] = {}
@@ -217,6 +218,18 @@ class Supervisor:
         it = self._item(iid)
         if not it or it.broken:
             return None
+        if getattr(it, "kind", None) == "web":
+            probe = getattr(self.eng, "web_missing", None)
+            unavailable = probe(refresh=True) if callable(probe) else ""
+            if unavailable:
+                # A missing compositor protocol or runtime is deterministic,
+                # not a renderer crash. Do not consume the crash budget or
+                # busy-spin on the same unavailable wallpaper every 50 ms.
+                self.next_try[name] = self.now() + 30
+                self.web_deferred[name] = iid
+                log.warning("%s: web wallpaper unavailable: %s", name, unavailable)
+                return None
+        self.web_deferred.pop(name, None)
         try:
             self.eng.start(cfg, it, name)
         except Exception as e:
@@ -236,6 +249,11 @@ class Supervisor:
             name = o["name"]
             e = match.get(name)
             iid = (e or {}).get("id")
+            if name in self.web_deferred and iid != self.web_deferred[name]:
+                # Replacing an unsupported web wallpaper must not inherit its
+                # 30-second retry delay.
+                self.web_deferred.pop(name, None)
+                self.next_try.pop(name, None)
             if not iid or paused or self.eng.is_stopped(name) or self.eng.busy(name):
                 continue
             if not self.eng.alive_fast(name):
@@ -285,6 +303,8 @@ class Supervisor:
         return hint
 
     def _guard(self, cfg, name: str, iid: str, layers, now: float):
+        if name in self.web_deferred and now < self.next_try.get(name, 0):
+            return  # stacking recovery must not bypass web availability throttle
         if self.eng.current_layer(name) != "background" or now - self.began.get(name, 0) < 1.0:
             return
         above = covered(layers, name)

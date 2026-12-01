@@ -72,10 +72,10 @@ def _fmt(spec: dict, val) -> str:
 _web_missing: str | None = None
 
 
-def web_missing() -> str:
-    """Empty when web wallpapers can play, else the packages that are missing."""
+def web_missing(*, refresh=False) -> str:
+    """Empty when web wallpapers can play. The daemon may refresh capabilities."""
     global _web_missing
-    if _web_missing is None:
+    if refresh or _web_missing is None:
         try:
             _web_missing = webplayer.available()
         except Exception as e:
@@ -650,6 +650,13 @@ def start(cfg, item: library.Item, output: str, overrides: dict | None = None, l
 
 
 def _start(cfg, item: library.Item, output: str, overrides: dict | None = None, legacy: bool = False) -> int:
+    # The UI, daemon, CLI restore and crash recovery all reach this path.
+    # Missing WebKit or GNOME layer-shell must not silently spawn a legacy
+    # renderer, replace output ownership, or retire a working wallpaper.
+    if item.kind == "web" and not legacy:
+        unavailable = web_missing()
+        if unavailable:
+            raise RuntimeError(f"Web wallpaper cannot start on this compositor: {unavailable}")
     # Switching should look like a cut, not a black frame. Instead of killing the running wallpaper first, start the
     # new one, wait for its first presented frame (the renderer touches --ready-file), and only then retire the old
     # process. Web wallpapers are the exception: two WebKit layers on one output fight, so they stop first.

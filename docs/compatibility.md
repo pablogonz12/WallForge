@@ -71,7 +71,7 @@ wallpaper's own preview image; differences that remain are usually one of the "N
 
 | | |
 |---|---|
-| Compositors | Any Wayland compositor with `wlr-layer-shell`: niri, Hyprland, Sway, river, labwc, KDE Plasma. Not GNOME Shell, not X11. |
+| Compositors | niri, Hyprland, Sway, river, labwc, KDE Plasma: wlr-layer-shell. GNOME Shell 51: the bundled extension, with video wallpapers tested; scene and web support unverified or unavailable. X11 unsupported. |
 | Multiple monitors | One player per output; a different wallpaper on each, or the same on all |
 | Fractional scaling | Yes |
 | GPU | OpenGL ES 3.0 through EGL. Tested on Mesa (AMD). |

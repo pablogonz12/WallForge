@@ -40,7 +40,7 @@ class SwitchTests(unittest.TestCase):
         (self.state / "DP.ready").write_text("1")
 
     def start(self):
-        return engine.start(None, SimpleNamespace(id="new"), "DP")
+        return engine.start(None, SimpleNamespace(id="new", kind="video"), "DP")
 
     def assert_old_state(self):
         self.assertEqual((self.state / "DP.pid").read_text(), str(self.old))
@@ -58,6 +58,23 @@ class SwitchTests(unittest.TestCase):
         engine.os.kill.assert_called_once_with(self.old, signal.SIGTERM)
         self.assertEqual((self.state / "DP.pid").read_text(), str(self.proc.pid))
         self.assertTrue(engine.pausable("DP"))
+
+    def test_unavailable_web_never_spawns_a_legacy_renderer_or_retires_old(self):
+        web = SimpleNamespace(id="web", kind="web")
+        with mock.patch.object(engine, "web_missing", return_value="GNOME has no layer-shell"):
+            with self.assertRaisesRegex(RuntimeError, "GNOME has no layer-shell"):
+                engine.start(None, web, "DP")
+        engine.subprocess.Popen.assert_not_called()
+        engine.stop.assert_not_called()
+        self.assert_old_state()
+
+    def test_missing_webkit_is_guarded_for_daemon_restore_as_well(self):
+        web = SimpleNamespace(id="web", kind="web")
+        with mock.patch.object(engine, "web_missing", return_value="webkitgtk-6.0"):
+            with self.assertRaisesRegex(RuntimeError, "webkitgtk-6.0"):
+                engine.start(None, web, "DP")
+        engine.subprocess.Popen.assert_not_called()
+        self.assert_old_state()
 
     def test_exit_preserves_old(self):
         self.proc.poll.return_value = 1
