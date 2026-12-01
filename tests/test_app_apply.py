@@ -109,7 +109,10 @@ class CompletionTests(unittest.TestCase):
                 state.append(node)
         methods = [n for n in window.body if isinstance(n, ast.FunctionDef)
                    and n.name in ("_on_apply_finished", "_remember", "_forget")]
-        ns = {"Adw": SimpleNamespace(Toast=lambda **kw: kw), "GLib": SimpleNamespace(timeout_add_seconds=mock.Mock()),
+        # Python 3.12 evaluates attribute annotations such as list[library.Item]
+        # when these constructor statements are executed. Python 3.14 defers them.
+        ns = {"library": SimpleNamespace(Item=object),
+              "Adw": SimpleNamespace(Toast=lambda **kw: kw), "GLib": SimpleNamespace(timeout_add_seconds=mock.Mock()),
               "time": SimpleNamespace(monotonic=lambda: 0)}
         cls = type("Window", (), {})
         instance = cls()
