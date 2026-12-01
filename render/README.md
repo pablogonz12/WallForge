@@ -81,6 +81,37 @@ must be verified by rendering (a rejected half-float attachment logs a fallback 
 Exit code 3 continues to mean an unrenderable scene; a renderable scene with omissions exits 0.
 `--make-test-scene DIR` writes a synthetic scene used by the tests.
 
+### Scene sound objects
+
+Scene sound playback is currently **disabled by default** pending review and
+integration testing of its isolated helper. The opt-in CLI flag
+--experimental-scene-sound is for isolated acceptance, not the application or
+daemon; it does not enable sound for ordinary wallpapers. The candidate supports visible
+`loop` and `single` sounds; random and multi-file objects and SceneScript
+triggers remain unsupported.
+
+The helper rejects package archives larger than 128 MiB before reading them;
+the normal renderer's package loading is unchanged. A helper can therefore
+hold a second package copy up to that limit, plus parser, scene and decoder
+allocations. The helper separately limits the project metadata to 4 MiB and
+each scene JSON to 16 MiB; project.json is opened using a regular-file
+descriptor-relative no-follow path. These limits do not bound total process
+address space, and opting into scene sound still runs a native FFmpeg decoder
+under the desktop user's permissions; protocol and format allowlists are not
+a full operating-system sandbox.
+Individual compressed sounds are limited to 16 MiB, cumulative
+compressed input to 32 MiB, retained PCM to 32 MiB, and voices to 32. Decoding
+uses an anonymous memory-backed file, not a named temporary file.
+
+Pause is not an atomic guarantee of silence: it can race a resume already sent
+to the helper, and the server or device may have buffered samples. The
+supervisor checks state at roughly 20 ms intervals and requests a flush, with a
+2 s timeout before killing a stalled helper; scheduler delays, blocking kernel
+operations and device buffering mean those are not universal timing bounds.
+
+For a synthetic audio fixture, use `--make-test-scene DIR --with-tone`; the
+default generated scene is unchanged.
+
 Debugging (environment): `WF_MAXFX=n` applies only the first n effects of each layer, `WF_ONLYFX=i` only effect i,
 `WF_PASSN=n` only the first n passes of an effect, `WF_DUMP_ALL=dir` writes every translated shader to a folder.
 

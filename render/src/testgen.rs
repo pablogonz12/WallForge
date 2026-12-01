@@ -80,9 +80,24 @@ pub fn files() -> Vec<(&'static str, Vec<u8>)> {
     ctx
 }
 
-pub fn make(dir: &Path) -> Result<(), String> {
+pub fn make(dir: &Path, with_tone: bool) -> Result<(), String> {
     std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
-    std::fs::write(dir.join("scene.pkg"), pkg::build(&files())).map_err(|e| e.to_string())?;
+    let mut content = files();
+    if with_tone {
+        let scene = content.iter_mut().find(|(name, _)| *name == "scene.json").unwrap();
+        let mut value: serde_json::Value = serde_json::from_slice(&scene.1).map_err(|e| e.to_string())?;
+        value["objects"].as_array_mut().unwrap().push(serde_json::json!({"id": 7, "sound": ["sounds/tone.wav"], "playbackmode": "loop"}));
+        scene.1 = j(value);
+        let count = 48000u32;
+        let mut wav = Vec::new();
+        wav.extend(b"RIFF"); wav.extend((36 + count * 2).to_le_bytes()); wav.extend(b"WAVEfmt ");
+        wav.extend(16u32.to_le_bytes()); wav.extend(1u16.to_le_bytes()); wav.extend(1u16.to_le_bytes());
+        wav.extend(48000u32.to_le_bytes()); wav.extend(96000u32.to_le_bytes());
+        wav.extend(2u16.to_le_bytes()); wav.extend(16u16.to_le_bytes()); wav.extend(b"data"); wav.extend((count * 2).to_le_bytes());
+        for i in 0..count { wav.extend(((12000.0 * (std::f32::consts::TAU * 440.0 * i as f32 / 48000.0).sin()) as i16).to_le_bytes()); }
+        content.push(("sounds/tone.wav", wav));
+    }
+    std::fs::write(dir.join("scene.pkg"), pkg::build(&content)).map_err(|e| e.to_string())?;
     let proj = serde_json::json!({"title": "wallforge synthetic test scene", "type": "scene", "file": "scene.json",
         "general": {"properties": {"gray": {"type": "slider", "value": 0.7}, "showhidden": {"type": "bool", "value": false}}}});
     std::fs::write(dir.join("project.json"), proj.to_string()).map_err(|e| e.to_string())
@@ -95,7 +110,7 @@ mod tests {
     #[test]
     fn synthetic_scene_parses_end_to_end() {
         let d = std::env::temp_dir().join(format!("wf-synth-{}", std::process::id()));
-        make(&d).unwrap();
+        make(&d, false).unwrap();
         let vfs = pkg::Vfs::open(&d, Some(d.join("no-assets"))).unwrap();
         assert!(vfs.pkg.is_some());
         let proj: serde_json::Value = serde_json::from_slice(&std::fs::read(d.join("project.json")).unwrap()).unwrap();

@@ -1,0 +1,67 @@
+name: Scene audio lifecycle
+
+on:
+  pull_request:
+    paths:
+      - render/src/scene_sound.rs
+      - render/src/sound_supervisor.rs
+      - render/src/sound_worker.rs
+      - render/src/scene_run.rs
+      - render/tools/scene-audio-smoke.py
+      - .github/workflows/scene-audio.yml
+  push:
+    branches: [main]
+    paths:
+      - render/src/scene_sound.rs
+      - render/src/sound_supervisor.rs
+      - render/src/sound_worker.rs
+      - render/src/scene_run.rs
+      - render/tools/scene-audio-smoke.py
+      - .github/workflows/scene-audio.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  scene-audio:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    container: archlinux:latest
+    steps:
+      - name: Install renderer, Wayland and PulseAudio test dependencies
+        run: pacman -Syu --noconfirm --needed git rust clang ffmpeg libva pkgconf mesa sway pulseaudio python ttf-dejavu
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build release renderer
+        run: cargo build --release --locked --manifest-path render/Cargo.toml
+      - name: Playback, pause, hide, resume, mute and helper reaping
+        run: |
+          set -euo pipefail
+          # Arch's sway binary has a file capability disallowed inside
+          # this unprivileged container. No GPU device is mounted.
+          setcap -r /usr/bin/sway || true
+          useradd -m tester
+          chmod -R a+rX "$GITHUB_WORKSPACE"
+          # shellcheck disable=SC2016 # child-shell variables expand under su, not here
+          su tester -s /bin/bash -c '
+            set -euo pipefail
+            export HOME=/home/tester
+            export XDG_RUNTIME_DIR=/tmp/wallforge-audio-runtime
+            export PULSE_RUNTIME_PATH="$XDG_RUNTIME_DIR/pulse"
+            mkdir -p "$XDG_RUNTIME_DIR"
+            chmod 700 "$XDG_RUNTIME_DIR"
+            pulseaudio --start --exit-idle-time=-1 --log-target=stderr
+            pactl load-module module-null-sink sink_name=wf_null >/dev/null
+            pactl set-default-sink wf_null
+            cd "$GITHUB_WORKSPACE"
+            timeout 100s python3 render/tools/scene-audio-smoke.py
+          '
+      - name: Keep logs from failed checks
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: scene-audio-lifecycle
+          path: /tmp/wallforge-scene-audio-acceptance/
+          if-no-files-found: ignore

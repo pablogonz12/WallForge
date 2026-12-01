@@ -8,6 +8,9 @@ mod particles;
 mod pkg;
 mod scene;
 mod scene_run;
+mod scene_sound;
+mod sound_supervisor;
+mod sound_worker;
 mod text;
 mod clock;
 mod scriptvis;
@@ -40,18 +43,107 @@ pub static HIDDEN: AtomicBool = AtomicBool::new(false);
 pub static PAUSED: AtomicBool = AtomicBool::new(false);
 extern "C" fn on_usr2(_: i32) {
     PAUSED.store(true, Ordering::SeqCst);
+    wake_signal_pipe();
 }
 extern "C" fn on_usr1(_: i32) {
     HIDDEN.store(false, Ordering::SeqCst);
     PAUSED.store(false, Ordering::SeqCst);
-    let fd = SIG_PIPE_W.load(Ordering::SeqCst);
-    if fd >= 0 { unsafe { libc::write(fd, [1u8].as_ptr() as *const _, 1); } }
+    wake_signal_pipe();
 }
 static SIG_PIPE_W: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(-1);
+
+// A wake pipe is preferable because hidden/paused renderers can sleep
+// indefinitely. If FD allocation fails, preserve availability by checking
+// signal state at a bounded rate instead of terminating the renderer.
+fn poll_timeout(computed: i32, pipe_ok: bool) -> i32 {
+    if pipe_ok { computed } else if computed < 0 { 250 } else { computed.min(250) }
+}
+
+#[cfg(test)]
+#[test]
+fn pipe_failure_retains_bounded_signal_poll() {
+    assert_eq!(poll_timeout(-1, true), -1);
+    assert_eq!(poll_timeout(600, true), 600);
+    assert_eq!(poll_timeout(-1, false), 250);
+    assert_eq!(poll_timeout(600, false), 250);
+    assert_eq!(poll_timeout(30, false), 30);
+}
+// Both pipe ends remain open until process exit. A full nonblocking pipe already
+// contains a wakeup; preserve errno because this can interrupt arbitrary code.
+fn wake_signal_pipe() {
+    unsafe {
+        let errno = libc::__errno_location();
+        let saved = *errno;
+        let fd = SIG_PIPE_W.load(Ordering::SeqCst);
+        if fd >= 0 {
+            loop {
+                let rc = libc::write(fd, [1u8].as_ptr().cast(), 1);
+                if rc >= 0 || *errno != libc::EINTR { break; }
+            }
+        }
+        *errno = saved;
+    }
+}
+
+#[cfg(test)]
+mod signal_wake_tests {
+    use super::*;
+    use std::sync::Barrier;
+
+    #[test]
+    #[ignore = "runs with process-wide signal handlers in a subprocess"]
+    fn signal_child() {
+        let mut pipe = [-1; 2];
+        unsafe {
+            assert_eq!(libc::pipe2(pipe.as_mut_ptr(), libc::O_NONBLOCK | libc::O_CLOEXEC), 0);
+            SIG_PIPE_W.store(pipe[1], Ordering::SeqCst);
+            let mut action: libc::sigaction = std::mem::zeroed();
+            action.sa_sigaction = on_usr2 as *const () as usize;
+            libc::sigemptyset(&mut action.sa_mask);
+            assert_eq!(libc::sigaction(libc::SIGUSR2, &action, std::ptr::null_mut()), 0);
+        }
+        PAUSED.store(false, Ordering::SeqCst);
+        let barrier = std::sync::Arc::new(Barrier::new(2));
+        let other = barrier.clone();
+        let thread = std::thread::spawn(move || {
+            unsafe {
+                let mut set: libc::sigset_t = std::mem::zeroed();
+                libc::sigemptyset(&mut set);
+                libc::sigaddset(&mut set, libc::SIGUSR2);
+                assert_eq!(libc::pthread_sigmask(libc::SIG_UNBLOCK, &set, std::ptr::null_mut()), 0);
+            }
+            other.wait();
+            std::thread::sleep(Duration::from_millis(50));
+            assert_eq!(unsafe { libc::pthread_kill(libc::pthread_self(), libc::SIGUSR2) }, 0);
+        });
+        barrier.wait();
+        let start = Instant::now();
+        let mut fd = libc::pollfd { fd: pipe[0], events: libc::POLLIN, revents: 0 };
+        assert_eq!(unsafe { libc::poll(&mut fd, 1, 1000) }, 1);
+        assert_ne!(fd.revents & libc::POLLIN, 0);
+        assert!(PAUSED.load(Ordering::SeqCst));
+        assert!(start.elapsed() < Duration::from_millis(900));
+        thread.join().unwrap();
+
+        // A full pipe must not block the signal handler, and remains readable.
+        let bytes = [1u8; 4096];
+        while unsafe { libc::write(pipe[1], bytes.as_ptr().cast(), bytes.len()) } > 0 {}
+        on_usr2(libc::SIGUSR2);
+        assert_eq!(unsafe { libc::poll(&mut fd, 1, 0) }, 1);
+    }
+
+    #[test]
+    fn signal_on_other_thread_wakes_poll() {
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "signal_wake_tests::signal_child", "--ignored"])
+            .status().unwrap();
+        assert!(status.success());
+    }
+}
+
 extern "C" fn on_signal(_: i32) {
     STOP.store(true, Ordering::SeqCst);
-    let fd = SIG_PIPE_W.load(Ordering::SeqCst);
-    if fd >= 0 { unsafe { libc::write(fd, [1u8].as_ptr() as *const _, 1); } } // wakes poll() so it can sleep without a timeout
+    wake_signal_pipe();
 }
 
 /// Watchdog: ffmpeg (frame threads) and VAAPI can block forever on corrupt streams / GPU faults.
@@ -72,6 +164,8 @@ fn spawn_watchdog(base: Instant) {
 fn fatal(msg: &str) -> ! { eprintln!("wallforge-render: {msg}"); std::process::exit(1) }
 
 struct Args {
+    audio_helper: bool,
+    scene_audio: bool,
     output: String,
     bg: PathBuf,
     scaling: Scaling,
@@ -87,6 +181,7 @@ struct Args {
     assets_dir: Option<PathBuf>,
     props: Vec<(String, String)>,
     make_test: Option<PathBuf>,
+    with_tone: bool,
     screenshot: Option<PathBuf>,
     shot_size: (i32, i32),
     shot_time: f32,
@@ -97,17 +192,19 @@ struct Args {
 
 fn usage() -> ! {
     eprintln!("usage: wallforge-render --output NAME --bg <dir|video> [--scaling fill|fit|stretch] [--fps N] \
-               [--scale 25..100] [--hidden] [--layer background|bottom|top|overlay] [--window] [--silent] [--no-audio-processing] [--volume N] [--duration SECS] [--software] [--disable-particles] [--disable-bloom] [--assets-dir DIR] [--set-property key=value]...\n       wallforge-render --check <dir|video>   (probe, print one JSON line, no window)");
+               [--scale 25..100] [--hidden] [--layer background|bottom|top|overlay] [--window] [--silent] [--experimental-scene-sound] [--no-audio-processing] [--volume N] [--duration SECS] [--software] [--disable-particles] [--disable-bloom] [--assets-dir DIR] [--set-property key=value]...\n       wallforge-render --check <dir|video>   (probe, print one JSON line, no window)");
     std::process::exit(2)
 }
 
 fn parse_args() -> Args {
-    let mut a = Args { output: String::new(), bg: PathBuf::new(), scaling: Scaling::Fill, fps: 30.0,
-        layer: zwlr_layer_shell_v1::Layer::Background, window: false, duration: None, force_sw: false, disable_bloom: false, volume: 100, silent: false, check: false, assets_dir: None, props: vec![], make_test: None, screenshot: None, ready_file: None, hidden: false, shot_size: (1920, 1080), shot_time: 0.0, scale: 100 };
+    let mut a = Args { audio_helper: false, scene_audio: false, output: String::new(), bg: PathBuf::new(), scaling: Scaling::Fill, fps: 30.0,
+        layer: zwlr_layer_shell_v1::Layer::Background, window: false, duration: None, force_sw: false, disable_bloom: false, volume: 100, silent: false, check: false, assets_dir: None, props: vec![], make_test: None, with_tone: false, screenshot: None, ready_file: None, hidden: false, shot_size: (1920, 1080), shot_time: 0.0, scale: 100 };
     let mut it = std::env::args().skip(1);
     while let Some(k) = it.next() {
         let mut val = || it.next().unwrap_or_else(|| usage());
         match k.as_str() {
+            "--scene-audio-helper" => a.audio_helper = true,
+            "--experimental-scene-sound" => a.scene_audio = true,
             "--output" => a.output = val(),
             "--bg" => a.bg = PathBuf::from(val()),
             "--scaling" => a.scaling = match val().as_str() { "fill" => Scaling::Fill, "fit" => Scaling::Fit, "stretch" => Scaling::Stretch, _ => usage() },
@@ -132,9 +229,15 @@ fn parse_args() -> Args {
             "--screenshot-size" => { let v = val(); match v.split_once('x').and_then(|(w, h)| Some((w.parse().ok()?, h.parse().ok()?))) { Some(s) => a.shot_size = s, None => usage() } }
             "--screenshot-time" => a.shot_time = val().parse().unwrap_or_else(|_| usage()),
             "--make-test-scene" => { a.make_test = Some(PathBuf::from(val())); }
+            "--with-tone" => a.with_tone = true,
             "--check" => { a.check = true; a.bg = PathBuf::from(val()); }
             _ => usage(),
         }
+    }
+    if a.with_tone && a.make_test.is_none() { usage(); }
+    if a.audio_helper {
+        if a.bg.as_os_str().is_empty() { usage(); }
+        return a;
     }
     if a.check || a.make_test.is_some() { return a; }
     if (a.output.is_empty() && a.screenshot.is_none()) || a.bg.as_os_str().is_empty() || a.fps <= 0.0 { usage() }
@@ -314,8 +417,12 @@ fn main() {
         }
     }));
     let args = parse_args();
+    if args.audio_helper {
+        scene_sound::helper_main(&args);
+        return;
+    }
     if let Some(d) = &args.make_test {
-        testgen::make(d).unwrap_or_else(|e| fatal(&e));
+        testgen::make(d, args.with_tone).unwrap_or_else(|e| fatal(&e));
         println!("{}", d.display());
         return;
     }
@@ -342,9 +449,12 @@ fn main() {
     if std::env::var_os("WALLFORGE_FFMPEG_LOG").is_none() { unsafe { ffmpeg_sys_next::av_log_set_level(ffmpeg_sys_next::AV_LOG_QUIET) }; }
     let wd_base = Instant::now();
     spawn_watchdog(wd_base);
-    let mut sig_pipe = [0i32; 2];
-    unsafe {
-        if libc::pipe2(sig_pipe.as_mut_ptr(), libc::O_NONBLOCK | libc::O_CLOEXEC) == 0 { SIG_PIPE_W.store(sig_pipe[1], Ordering::SeqCst); }
+    let mut sig_pipe = [-1i32; 2];
+    let wake_pipe_ok = unsafe { libc::pipe2(sig_pipe.as_mut_ptr(), libc::O_NONBLOCK | libc::O_CLOEXEC) == 0 };
+    if wake_pipe_ok {
+        SIG_PIPE_W.store(sig_pipe[1], Ordering::SeqCst);
+    } else {
+        eprintln!("wallforge-render: note: signal wake pipe unavailable; using timed fallback");
     }
     unsafe {
         let mut sa: libc::sigaction = std::mem::zeroed();
@@ -568,8 +678,9 @@ fn main() {
             };
             // Frame just presented and the next one is not due yet: the compositor's events (frame done, buffer
             // release) would each wake us. Sleep on the signal pipe only until the frame is due, then read them all at once.
-            let sleep_only = !app.cb_ready && !first && next_due > now && last_render.elapsed() < period * 3;
+            let sleep_only = wake_pipe_ok && !app.cb_ready && !first && next_due > now && last_render.elapsed() < period * 3;
             let timeout_ms = if sleep_only { let r = next_due - now; let t = r.as_micros().div_ceil(1000).clamp(1, 3_600_000) as i32; if timeout_ms >= 0 { t.min(timeout_ms) } else { t } } else { timeout_ms };
+            let timeout_ms = poll_timeout(timeout_ms, wake_pipe_ok);
             let r = unsafe { libc::poll(fds.as_mut_ptr().add(sleep_only as usize), 2 - sleep_only as libc::nfds_t, timeout_ms) };
             if r > 0 && fds[1].revents != 0 { let mut junk = [0u8; 16]; unsafe { libc::read(sig_pipe[0], junk.as_mut_ptr() as *mut _, 16); } } // USR1/USR2 wake-ups: drain, or poll() spins
             if dbg { if sleep_only { st_to += 1 } else { st_ev += 1 } }

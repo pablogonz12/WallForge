@@ -68,8 +68,9 @@ impl Pkg {
 fn norm(n: &str) -> String { n.replace('\\', "/").trim_start_matches('/').to_lowercase() }
 
 /// Layered lookup. Names are case-insensitive inside the pkg (WE content is Windows-authored).
+#[derive(Clone)]
 pub struct Vfs {
-    pub pkg: Option<Pkg>,
+    pub pkg: Option<std::sync::Arc<Pkg>>,
     pub dir: PathBuf,
     pub assets: Option<PathBuf>,
 }
@@ -86,9 +87,25 @@ impl Vfs {
         // The archive is an asset too: do not follow a wallpaper-controlled symlink
         // to an unrelated file (or block on a FIFO masquerading as scene.pkg).
         let pkg = match Self::from_disk(dir, "scene.pkg").or_else(|| Self::from_disk(dir, "gifscene.pkg")) {
-            Some(data) => Some(Pkg::parse(data)?),
+            Some(data) => Some(std::sync::Arc::new(Pkg::parse(data)?)),
             None => None,
         };
+        Ok(Vfs { pkg, dir: dir.to_path_buf(), assets: assets.or_else(detect_assets_dir) })
+    }
+    /// The audio helper never duplicates an unbounded scene package or follows
+    /// wallpaper-provided symlinks. A configured root symlink is still permitted.
+    pub fn open_audio(dir: &Path, assets: Option<PathBuf>, limit: usize) -> Result<Vfs, String> {
+        let mut pkg = None;
+        for name in ["scene.pkg", "gifscene.pkg"] {
+            let Some(mut file) = Self::disk_file(dir, name) else { continue; };
+            let size = file.metadata().map_err(|e| format!("audio package {name}: {e}"))?.len();
+            if size > limit as u64 { return Err(format!("audio package {name} exceeds {limit} byte limit")); }
+            let mut data = Vec::new();
+            file.take(limit as u64 + 1).read_to_end(&mut data).map_err(|e| format!("audio package {name}: {e}"))?;
+            if data.len() > limit { return Err(format!("audio package {name} exceeds {limit} byte limit")); }
+            pkg = Some(std::sync::Arc::new(Pkg::parse(data)?));
+            break;
+        }
         Ok(Vfs { pkg, dir: dir.to_path_buf(), assets: assets.or_else(detect_assets_dir) })
     }
     /// Open a regular asset strictly beneath a configured root. Every component is
@@ -148,6 +165,38 @@ impl Vfs {
         if let Some(d) = Self::from_disk(&self.dir, name) { return Some(d); }
         if let Some(a) = &self.assets { if let Some(d) = Self::from_disk(a, name) { return Some(d); } }
         None
+    }
+    /// A metadata file that must come from the wallpaper root (never from
+    /// scene.pkg or the shared assets directory). Descriptor-relative open,
+    /// regular-file check and byte limit are enforced before parsing JSON.
+    pub(crate) fn read_loose_bounded(root: &Path, name: &str, limit: usize) -> Result<Vec<u8>, String> {
+        let mut file = Self::disk_file(root, name)
+            .ok_or_else(|| format!("{name} is missing, a symlink or not a regular contained file"))?;
+        if file.metadata().map_err(|e| e.to_string())?.len() > limit as u64 {
+            return Err(format!("{name} exceeds {limit} byte limit"));
+        }
+        let mut bytes = Vec::new();
+        file.take(limit as u64 + 1).read_to_end(&mut bytes).map_err(|e| e.to_string())?;
+        if bytes.len() > limit { return Err(format!("{name} exceeds {limit} byte limit")); }
+        Ok(bytes)
+    }
+    /// Audio helper reads exactly the same trusted regular files as the renderer.
+    /// Bound memory before allocation and never follow a symlink in either root.
+    pub fn read_bounded(&self, name: &str, limit: usize) -> Result<Vec<u8>, String> {
+        if let Some(data) = self.pkg.as_ref().and_then(|pkg| pkg.get(name)) {
+            return if data.len() > limit { Err("sound byte budget exceeded".into()) } else { Ok(data.to_vec()) };
+        }
+        for root in std::iter::once(&self.dir).chain(self.assets.iter()) {
+            if let Some(mut file) = Self::disk_file(root, name) {
+                if file.metadata().map_err(|e| e.to_string())?.len() > limit as u64 {
+                    return Err("sound byte budget exceeded".into());
+                }
+                let mut bytes = Vec::new();
+                file.take(limit as u64 + 1).read_to_end(&mut bytes).map_err(|e| e.to_string())?;
+                return if bytes.len() > limit { Err("sound byte budget exceeded".into()) } else { Ok(bytes) };
+            }
+        }
+        Err("sound file not found or not a regular contained file".into())
     }
     pub fn read_str(&self, name: &str) -> Option<String> { self.read(name).map(|d| String::from_utf8_lossy(&d).into_owned()) }
     pub fn read_json(&self, name: &str) -> Option<serde_json::Value> {
@@ -222,6 +271,12 @@ mod tests {
         }
         assert!(vfs.read("Materials/internal.txt").is_none(),
                 "even internal symlinks are rejected to avoid races");
+        for name in ["Materials/direct.txt", "materials/DIRECT.txt", "Materials/Linked/secret.txt",
+                     "materials/linked/SECRET.TXT", "Materials/internal.txt", "../outside/secret.txt"] {
+            assert!(vfs.read_bounded(name, 1024).is_err(), "audio lookup followed link: {name}");
+        }
+        assert_eq!(vfs.read_bounded("materials/GOOD.txt", 4).unwrap(), b"good");
+        assert!(vfs.read_bounded("materials/GOOD.txt", 3).is_err());
         // A configured root may itself be a symlink (Steam library location).
         let alias = root.join("location");
         symlink(&content, &alias).unwrap();
@@ -255,6 +310,8 @@ mod tests {
         symlink(&archive, root.join("scene/scene.pkg")).unwrap();
         let vfs = Vfs::open(&root.join("scene"), Some(root.join("assets"))).unwrap();
         assert!(vfs.pkg.is_none(), "a symlinked archive must not be followed");
+        assert!(Vfs::open_audio(&root.join("scene"), Some(root.join("assets")), 1024).unwrap().pkg.is_none(),
+                "the audio helper must not follow a symlinked scene package");
         let fifo = root.join("scene/gifscene.pkg");
         let c = CString::new(std::os::unix::ffi::OsStrExt::as_bytes(fifo.as_os_str())).unwrap();
         assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
@@ -262,6 +319,25 @@ mod tests {
         assert!(vfs.pkg.is_none());
         assert!(!vfs.exists("gifscene.pkg"), "FIFOs must not be treated as assets");
         assert!(vfs.read("gifscene.pkg").is_none());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn loose_metadata_uses_bounded_nofollow_opens() {
+        use std::os::unix::fs::symlink;
+        let root = std::env::temp_dir().join(format!("wf-loose-metadata-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("wallpaper")).unwrap();
+        let project = root.join("wallpaper/project.json");
+        std::fs::write(&project, b"{\"type\":\"scene\"}").unwrap();
+        assert_eq!(Vfs::read_loose_bounded(&root.join("wallpaper"), "project.json", 64).unwrap(),
+                   b"{\"type\":\"scene\"}");
+        assert!(Vfs::read_loose_bounded(&root.join("wallpaper"), "project.json", 5)
+                .unwrap_err().contains("exceeds"));
+        std::fs::rename(&project, root.join("outside.json")).unwrap();
+        symlink(root.join("outside.json"), &project).unwrap();
+        assert!(Vfs::read_loose_bounded(&root.join("wallpaper"), "project.json", 64).is_err());
         std::fs::remove_dir_all(root).unwrap();
     }
 
@@ -279,6 +355,35 @@ mod tests {
         d.truncate(d.len() - 4);
         assert!(Pkg::parse(d).is_err());
         assert!(Pkg::parse(vec![4, 0, 0, 0, b'X', b'X', b'X', b'X', 0, 0, 0, 0]).is_err());
+    }
+    #[test]
+    fn bounded_reads_respect_layers_and_limits() {
+        let dir = std::env::temp_dir().join(format!("wf-bounded-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("Disk.WAV"), [1, 2, 3, 4]).unwrap();
+        let vfs = Vfs { pkg: Some(std::sync::Arc::new(Pkg::parse(build(&[("pkg.wav", vec![5; 5])])).unwrap())), dir: dir.clone(), assets: None };
+        assert_eq!(vfs.read_bounded("disk.wav", 4).unwrap(), [1, 2, 3, 4]);
+        assert!(vfs.read_bounded("disk.wav", 3).is_err());
+        assert!(vfs.read_bounded("pkg.wav", 4).is_err());
+        assert_eq!(vfs.read_bounded("pkg.wav", 5).unwrap().len(), 5);
+        assert!(vfs.read_bounded("../disk.wav", 10).is_err());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+    #[test]
+    fn audio_package_limit_rejects_oversized_and_sparse_files() {
+        let dir = std::env::temp_dir().join(format!("wf-audio-pkg-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("scene.pkg");
+        let archive = build(&[("scene.json", vec![b'x'; 256])]);
+        std::fs::write(&path, &archive).unwrap();
+        assert!(Vfs::open_audio(&dir, None, 128).err().unwrap().contains("exceeds"));
+        assert!(Vfs::open(&dir, None).unwrap().pkg.is_some());
+        assert!(Vfs::open_audio(&dir, None, archive.len()).unwrap().pkg.is_some());
+        let file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+        file.set_len(128 * 1024 * 1024 + 1).unwrap();
+        drop(file);
+        assert!(Vfs::open_audio(&dir, None, 128 * 1024 * 1024).err().unwrap().contains("exceeds"));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }
 
