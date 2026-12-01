@@ -253,7 +253,21 @@ fn gl_swizzle(id: u32, fmt: Fmt) {
 
 impl Set {
     pub fn is_empty(&self) -> bool { self.sys.is_empty() }
-    pub fn clear(&mut self) { self.sys.clear(); self.last = None; }
+    pub fn clear(&mut self) {
+        for s in self.sys.drain(..) { unsafe { gl::DeleteVertexArrays(1, &s.vao); gl::DeleteBuffers(1, &s.vbo); } }
+        self.last = None;
+    }
+
+    /// Called by Engine while its creating GL context is current. Cached textures survive ordinary resizes.
+    pub fn destroy(&mut self) {
+        self.clear();
+        unsafe {
+            gl::UseProgram(0);
+            if self.prog != 0 { gl::DeleteProgram(self.prog); self.prog = 0; }
+            if self.white != 0 { gl::DeleteTextures(1, &self.white); self.white = 0; }
+            for (_, entry) in self.cache.drain() { if let Some((id, _, _, _)) = entry { gl::DeleteTextures(1, &id); } }
+        }
+    }
 
     fn white_tex(&mut self) -> u32 {
         if self.white == 0 { unsafe {

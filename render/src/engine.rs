@@ -5,7 +5,7 @@ use crate::scene::{self, Kind, Mat4, Scene};
 use crate::shader::{self, Uniform};
 use crate::tex::{self, GlTex, TexMeta};
 use serde_json::{Map, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ffi::CString;
 
 pub use crate::gfx::Scaling;
@@ -143,7 +143,7 @@ struct Layer {
 
 pub struct Engine {
     layers: Vec<Layer>, prog: u32, u_mvp: i32, u_size: i32, u_tint: i32, u_pm: i32, u_flip: i32, u_uvs: i32, u_uvo: i32,
-    vao: u32, view: Mat4, pub clear: [f32; 3], scene_wh: (f32, f32),
+    vao: u32, vbo: u32, view: Mat4, pub clear: [f32; 3], scene_wh: (f32, f32),
     pub animated: bool, pub audio_dirty: bool, pub vram: usize, pub notes: Vec<String>, scene_rt: Option<Target>, white: u32, black: u32,
     out: (i32, i32), screen: (i32, i32), main_rt: Option<Target>, scaling: Scaling, vfs: Vfs, scene: Scene, shader_cache: HashMap<String, Option<shader::Translated>>,
     t0: std::time::Instant, time_override: Option<f32>, videos: Vec<crate::video::VideoTex>, texts: Vec<crate::text::Live>, parts: crate::particles::Set,
@@ -158,20 +158,25 @@ pub struct Engine {
     bloom_uniforms: Option<BloomUniforms>,
     bloom_suspended: bool,
     context: crate::egl::EGLContext,
+    // One owner for uploaded scene textures and effect programs, including failed effect chains.
+    // Layers and passes borrow these names; text and particle resources retain their own owners.
+    owned_textures: HashSet<u32>,
+    owned_programs: HashSet<u32>,
 }
 
 impl Drop for Engine {
     fn drop(&mut self) {
-        // GL names belong to the creating context, not an arbitrary current context.
-        // Both renderer entry points drop Engine before unbinding EGL.
+        // GL names belong to the creating context. Entry points drop Engine before unbinding EGL.
         if unsafe { crate::egl::eglGetCurrentContext() } == self.context && !self.context.is_null() {
-            if let Some(rt) = self.scene_rt.take() { rt.free(); }
-            if let Some(rt) = self.main_rt.take() { rt.free(); }
-            if self.bloom_prog != 0 { unsafe {
-                let mut current = 0; gl::GetIntegerv(gl::CURRENT_PROGRAM, &mut current);
-                if current as u32 == self.bloom_prog { gl::UseProgram(0); }
-                gl::DeleteProgram(self.bloom_prog);
-            } }
+            self.free_scene_resources();
+            self.parts.destroy();
+            unsafe {
+                gl::UseProgram(0);
+                for program in [self.prog, self.bloom_prog] { if program != 0 { gl::DeleteProgram(program); } }
+                for texture in [self.white, self.black] { if texture != 0 { gl::DeleteTextures(1, &texture); } }
+                gl::DeleteVertexArrays(1, &self.vao);
+                gl::DeleteBuffers(1, &self.vbo);
+            }
         }
     }
 }
@@ -350,9 +355,60 @@ mod bloom_gl_tests {
             drop(required);
             assert_eq!(gl::IsFramebuffer(main.fbo), gl::FALSE);
             assert_eq!(gl::IsTexture(main.tex), gl::FALSE);
+            verify_scene_resource_lifetime();
+            crate::video::verify_embedded_pause();
             eglMakeCurrent(d, null, null, null);
             eglDestroySurface(d, surface);
         }
+    }
+}
+
+#[cfg(test)]
+unsafe fn verify_scene_resource_lifetime() {
+    let make = |broken: bool| {
+        let mut files = crate::testgen::files();
+        if broken {
+            // Compile a program and allocate a cached texture, then fail a later sampler lookup.
+            let material = files.iter_mut().find(|(name, _)| *name == "materials/effects/wftest.json").unwrap();
+            material.1 = serde_json::json!({"passes":[{"shader":"effects/wftest","textures":[null,"sq","absent"]}]}).to_string().into_bytes();
+        }
+        let pkg = crate::pkg::Pkg::parse(crate::pkg::build(&files)).unwrap();
+        let vfs = Vfs { pkg: Some(pkg), dir: std::path::PathBuf::new(), assets: None };
+        let scene = scene::parse(&vfs.read_json("scene.json").unwrap(), &scene::Props::default()).unwrap();
+        Engine::new(vfs, scene, (64, 64), Scaling::Fit).unwrap()
+    };
+    for broken in [false, true] {
+        let mut engine = make(broken);
+        let counts = (engine.owned_textures.len(), engine.owned_programs.len());
+        assert!(counts.0 >= 4 && counts.1 >= 3);
+        if broken { assert!(engine.notes.iter().any(|n| n.contains("absent"))); }
+        for size in 32..44 {
+            engine.tick(); engine.draw().unwrap();
+            let textures: Vec<_> = engine.owned_textures.iter().copied().collect();
+            let programs: Vec<_> = engine.owned_programs.iter().copied().collect();
+            let fbos: Vec<_> = engine.layers.iter().flat_map(|l| l.ping.into_iter().flat_map(|(a, b)| [a.fbo, b.fbo]))
+                .chain(engine.layers.iter().flat_map(|l| l.named.values().map(|t| t.fbo))).collect();
+            assert!(textures.iter().all(|id| gl::IsTexture(*id) == gl::TRUE));
+            assert!(programs.iter().all(|id| gl::IsProgram(*id) == gl::TRUE));
+            engine.free_scene_resources();
+            // Inspect before rebuilding, because drivers may reuse deleted numeric names.
+            assert!(textures.iter().all(|id| gl::IsTexture(*id) == gl::FALSE));
+            assert!(programs.iter().all(|id| gl::IsProgram(*id) == gl::FALSE));
+            assert!(fbos.iter().all(|id| gl::IsFramebuffer(*id) == gl::FALSE));
+            engine.resize((size, size + 1));
+            assert_eq!((engine.owned_textures.len(), engine.owned_programs.len()), counts);
+            assert_eq!(gl::GetError(), gl::NO_ERROR);
+        }
+        let (vao, vbo, prog, black) = (engine.vao, engine.vbo, engine.prog, engine.black);
+        let textures: Vec<_> = engine.owned_textures.iter().copied().collect();
+        let programs: Vec<_> = engine.owned_programs.iter().copied().collect();
+        drop(engine);
+        assert_eq!(gl::IsVertexArray(vao), gl::FALSE);
+        assert_eq!(gl::IsBuffer(vbo), gl::FALSE);
+        assert_eq!(gl::IsProgram(prog), gl::FALSE);
+        assert_eq!(gl::IsTexture(black), gl::FALSE);
+        assert!(textures.iter().all(|id| gl::IsTexture(*id) == gl::FALSE));
+        assert!(programs.iter().all(|id| gl::IsProgram(*id) == gl::FALSE));
     }
 }
 
@@ -370,10 +426,10 @@ impl Engine {
             gl::Disable(gl::DEPTH_TEST); gl::Disable(gl::DITHER); gl::PixelStorei(gl::UNPACK_ALIGNMENT, 1);
         }
         let mut e = Engine { layers: vec![], prog, u_mvp: loc(prog, "mvp"), u_size: loc(prog, "size"), u_tint: loc(prog, "tint"), u_pm: loc(prog, "pm"), u_flip: loc(prog, "flip"), u_uvs: loc(prog, "uvs"), u_uvo: loc(prog, "uvo"),
-            vao, view: scene::ident(), clear: scene.clear, scene_wh: (scene.width, scene.height), animated: false, audio_dirty: false, vram: 0, notes: vec![], scene_rt: None, white: 0, black: 0,
+            vao, vbo, view: scene::ident(), clear: scene.clear, scene_wh: (scene.width, scene.height), animated: false, audio_dirty: false, vram: 0, notes: vec![], scene_rt: None, white: 0, black: 0,
             out, screen: out, main_rt: None, scaling, vfs, scene, shader_cache: HashMap::new(), t0: std::time::Instant::now(), time_override: None, videos: vec![], texts: vec![], parts: Default::default(), prov: HashMap::new(), frame_state: vec![], frame_tex: vec![], frame_pre: vec![],
             audio: None, audio_tried: false, spec: crate::audiocap::Snapshot::ZERO, bloom_prog: 0, bloom_uniforms: None, bloom_suspended: false,
-            context: unsafe { crate::egl::eglGetCurrentContext() } };
+            context: unsafe { crate::egl::eglGetCurrentContext() }, owned_textures: HashSet::new(), owned_programs: HashSet::new() };
         if e.scene.bloom.is_some() {
             #[cfg(test)]
             let fs = if FAIL_BLOOM_SHADER.with(|v| v.get()) { "invalid shader" } else { BLOOM_FS };
@@ -459,8 +515,8 @@ impl Engine {
         }
     }
 
-    /// (Re)build all GPU resources for the current output size (texture mips / FBO sizes depend on it).
-    fn rebuild(&mut self) {
+    /// Release each scene allocation exactly once; pooled targets and cached textures are borrowed by layers.
+    fn free_scene_resources(&mut self) {
         // free the previous layers' buffers once each (the effect pool shares slots between layers)
         {
             let mut seen: std::collections::HashSet<u32> = std::collections::HashSet::new();
@@ -473,10 +529,22 @@ impl Engine {
             }
         }
         if let Some(rt) = self.scene_rt.take() { rt.free(); }
-        self.bloom_suspended = false;
-        self.videos.clear(); self.texts.clear(); self.layers.clear(); self.parts.clear(); self.vram = 0; self.animated = false;
+        // Stop decode workers before deleting the textures they feed.
+        self.videos.clear(); self.texts.clear(); self.layers.clear(); self.parts.clear();
+        unsafe {
+            gl::UseProgram(0);
+            for id in self.owned_programs.drain() { gl::DeleteProgram(id); }
+            for id in self.owned_textures.drain() { gl::DeleteTextures(1, &id); }
+        }
+        self.vram = 0; self.animated = false;
         self.prov.clear(); self.frame_state.clear(); self.frame_tex.clear();
         if let Some(rt) = self.main_rt.take() { rt.free(); }
+    }
+
+    /// (Re)build all GPU resources for the current output size (texture mips / FBO sizes depend on it).
+    fn rebuild(&mut self) {
+        self.free_scene_resources();
+        self.bloom_suspended = false;
         let (v, sx, sy) = view_matrix(self.scene_wh.0, self.scene_wh.1, self.out.0, self.out.1, self.scaling);
         self.view = v;
         let s3tc = tex::has_s3tc();
@@ -537,6 +605,7 @@ impl Engine {
             let px = ((size[0] * scale[0].abs() * sx).ceil().max(1.0) as i32, (size[1] * scale[1].abs() * sy).ceil().max(1.0) as i32);
             let up = if matches!(t.payload, tex::Payload::Mp4(_)) { tex::upload_video(&t, px.0 as u32, px.1 as u32, &meta).map(|(g, v)| { self.videos.push(v); self.animated = true; g }) } else { tex::upload(&t, px.0 as u32, px.1 as u32, &meta, s3tc) };
             let gt = match up { Ok(g) => g, Err(e) => { self.note(format!("layer '{name}': {e}, skipped")); continue } };
+            self.owned_textures.insert(gt.id);
             frames = t.frames.clone(); tex_wh = (t.tex_w as f32, t.tex_h as f32);
             (size, px, gt)
             };
@@ -647,6 +716,7 @@ impl Engine {
             }
             return Err(format!("shader '{}' {}", mat.shader, e.lines().next().unwrap_or("")));
         } };
+        self.owned_programs.insert(prog);
         let tr = tr_fix.as_ref().unwrap_or(tr);
         let uniforms: Vec<(Uniform, i32)> = tr.uniforms.iter().map(|u| (u.clone(), loc(prog, &u.name))).filter(|(_, l)| *l >= 0).collect();
         let mut values: HashMap<String, Vec<f32>> = HashMap::new();
@@ -678,6 +748,7 @@ impl Engine {
                     let path = scene::tex_file(n);
                     if !cache.contains_key(&path) {
                         let r = self.vfs.read(&path).and_then(|b| tex::parse(&b, false).ok()).and_then(|t| tex::upload(&t, want.0, want.1, &TexMeta::default(), s3tc).ok());
+                        if let Some(g) = &r { self.owned_textures.insert(g.id); }
                         cache.insert(path.clone(), r);
                     }
                     match cache.get(&path).and_then(|x| x.as_ref()) { Some(g) => { textures.push(Some((g.id, (g.w, g.h)))); uvr.push(g.uv) }, None => return Err(format!("texture {path} not found")) }
@@ -781,12 +852,17 @@ impl Engine {
     pub fn tick(&mut self) {
         let fixed = self.time_override.map(|t| t as f64);
         for v in &mut self.videos { v.update(fixed); }
-        if let Some(a) = &self.audio {
-            let s = a.snapshot();
-            self.audio_dirty = s != self.spec;  // visualisers only redraw when the spectrum moved
+        self.poll_audio();
+    }
+
+    pub fn audio_fd(&self) -> i32 { self.audio.as_ref().map_or(-1, |a| a.wake_fd()) }
+    pub fn poll_audio(&mut self) {
+        if let Some(s) = self.audio.as_ref().and_then(|a| a.changed()) {
+            self.audio_dirty |= s != self.spec; // sticky until a successful frame, not just the next loop iteration
             self.spec = s;
         }
     }
+    pub fn set_paused(&self, paused: bool) { for video in &self.videos { video.set_paused(paused); } }
 
     fn set_uniform(&self, u: &Uniform, l: i32, p: &Pass, mvp: &Mat4, t: f32, tex_res: &[(f32, f32)]) {
         let name = u.name.as_str();

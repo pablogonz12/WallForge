@@ -100,6 +100,11 @@ def _autostart(raw: dict) -> list[tuple[str, str, str]]:
 def _renderer() -> tuple[str, str]:
     rend = paths.find_render()
     if not rend:
+        from . import deploy
+        root = Path(__file__).resolve().parents[1]
+        record = deploy.metadata(root)
+        if record and record.get("prefix") == str(root) and record["renderer"].get("mode") == "web-only":
+            return OK, "intentionally disabled (managed web-only installation)"
         return BAD, "not built: run ./install.sh, or cargo build --release in render/"
     return OK, str(rend)
 
@@ -170,6 +175,31 @@ def _previous_run() -> tuple[str, str, str] | None:
     return OK, "last run", f"{last.name} ends cleanly"
 
 
+def _installation(root=None) -> tuple[str, str]:
+    from . import deploy
+    root = root or Path(__file__).resolve().parents[1]
+    record = deploy.metadata(root)
+    if not record:
+        if deploy.has_manifest(root):
+            return BAD, "installation manifest is invalid; recover or reinstall the managed release"
+        return WARN, "no managed installation manifest; app/renderer pairing cannot be verified"
+    source, renderer = record["source"], record["renderer"]
+    revision = source.get("commit") or "unknown/local snapshot"
+    detail = f"app {revision}; renderer {renderer.get('source_commit') or renderer.get('mode', 'unknown')}"
+    try:
+        if renderer.get("mode") != "web-only":
+            binary = root / deploy.RENDERER
+            if not binary.is_file() or deploy.digest(binary) != renderer.get("binary_sha256"):
+                return BAD, detail + "; renderer missing or modified: reinstall a validated candidate"
+        if deploy.payload(root) != record["files"]:
+            return WARN, detail + "; installed source has local modifications"
+        if not source.get("commit"):
+            return WARN, detail + "; source and binary hashes recorded, exact Git revision unknown"
+        return OK, detail
+    except (OSError, RuntimeError) as error:
+        return WARN, f"installation identity check failed: {error}"
+
+
 def checks() -> list[tuple[str, str, str]]:
     """(status, label, detail or fix), in the order a setup problem usually appears."""
     out: list[tuple[str, str, str]] = []
@@ -190,6 +220,8 @@ def checks() -> list[tuple[str, str, str]]:
     st, msg, raw = _config()
     out.append((st, "config", msg))
     out.extend(_autostart(raw))
+    st, msg = _installation()
+    out.append((st, "installation", msg))
     st, msg = _renderer()
     out.append((st, "renderer", msg))
     st, msg = _assets(raw.get("assets_dir", ""))

@@ -231,14 +231,14 @@ pub fn upload(tex: u32, w: u32, h: u32, rgba: &[u8]) -> u32 {
 }
 
 /// A text layer's live state.
-pub struct Live { pub def: TextDef, font: Option<fontdue::Font>, pub w: u32, pub h: u32, k: f32, pub tex: u32, pub layer: usize, last: String, checked: Instant, dynamic: bool }
+pub struct Live { pub def: TextDef, font: Option<fontdue::Font>, pub w: u32, pub h: u32, k: f32, pub tex: u32, pub layer: usize, last: String, checked: Instant, dynamic: bool, context: crate::egl::EGLContext }
 
 impl Live {
     /// Returns the layer and, when a custom font could not be loaded, the name of that font.
     pub fn new(def: TextDef, read: &dyn Fn(&str) -> Option<Vec<u8>>, w: u32, h: u32, k: f32, layer: usize) -> (Live, Option<String>) {
         let (font, missing) = load_font(read, &def.font);
         let dynamic = def.format.is_some() || def.script.as_deref().map_or(false, |s| s.contains("new Date"));
-        let mut l = Live { def, font, w, h, k, tex: 0, layer, last: String::new(), checked: Instant::now(), dynamic };
+        let mut l = Live { def, font, w, h, k, tex: 0, layer, last: String::new(), checked: Instant::now(), dynamic, context: unsafe { crate::egl::eglGetCurrentContext() } };
         l.last = l.current(); l.draw(); (l, missing)
     }
     fn current(&self) -> String {
@@ -266,7 +266,11 @@ impl Live {
 
 /// The glyph texture lives in the engine's layer too; free it when the layer is rebuilt.
 impl Drop for Live {
-    fn drop(&mut self) { if self.tex != 0 { unsafe { gl::DeleteTextures(1, &self.tex); } } }
+    fn drop(&mut self) {
+        if self.tex != 0 && !self.context.is_null() && unsafe { crate::egl::eglGetCurrentContext() } == self.context {
+            unsafe { gl::DeleteTextures(1, &self.tex); }
+        }
+    }
 }
 
 #[cfg(test)]

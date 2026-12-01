@@ -2,6 +2,10 @@
 //! Format (public docs: RePKG): u32 len + "PKGV000x", u32 count, count * (u32 len + name, u32 offset, u32 size),
 //! file data follows the header; offsets are relative to the end of the header.
 use std::collections::HashMap;
+use std::ffi::CString;
+use std::fs::File;
+use std::io::Read;
+use std::os::fd::{AsRawFd, FromRawFd};
 use std::path::{Path, PathBuf};
 
 pub struct Pkg {
@@ -32,7 +36,11 @@ impl Pkg {
         let magic = r.str()?;
         if !magic.starts_with("PKGV") { return Err(format!("not a scene.pkg (magic '{magic}')")); }
         let count = r.u32()? as usize;
-        if count > 1_000_000 { return Err("pkg: implausible entry count".into()); }
+        if count > 1_000_000 || count > data.len().saturating_sub(r.p) / 12 {
+            // Even a zero-length name costs 12 bytes of header. Reject a claimed
+            // million-entry archive before allocating a large table for tiny input.
+            return Err("pkg: implausible or truncated entry table".into());
+        }
         let mut raw = Vec::with_capacity(count);
         for _ in 0..count {
             let name = r.str()?;
@@ -75,25 +83,65 @@ pub fn detect_assets_dir() -> Option<PathBuf> {
 
 impl Vfs {
     pub fn open(dir: &Path, assets: Option<PathBuf>) -> Result<Vfs, String> {
-        let pkg = match std::fs::read(dir.join("scene.pkg")).or_else(|_| std::fs::read(dir.join("gifscene.pkg"))) {
-            Ok(d) => Some(Pkg::parse(d)?),
-            Err(_) => None,
+        // The archive is an asset too: do not follow a wallpaper-controlled symlink
+        // to an unrelated file (or block on a FIFO masquerading as scene.pkg).
+        let pkg = match Self::from_disk(dir, "scene.pkg").or_else(|| Self::from_disk(dir, "gifscene.pkg")) {
+            Some(data) => Some(Pkg::parse(data)?),
+            None => None,
         };
         Ok(Vfs { pkg, dir: dir.to_path_buf(), assets: assets.or_else(detect_assets_dir) })
     }
-    fn from_disk(root: &Path, name: &str) -> Option<Vec<u8>> {
-        let rel = name.replace('\\', "/");
-        let rel = rel.trim_start_matches('/');
-        if rel.split('/').any(|c| c == "..") { return None; }
-        if let Ok(d) = std::fs::read(root.join(rel)) { return Some(d); }
-        // case-insensitive walk (pkg names are lowercase-insensitive, Linux disks are not)
-        let mut cur = root.to_path_buf();
-        for comp in rel.split('/') {
-            let want = comp.to_lowercase();
-            let ent = std::fs::read_dir(&cur).ok()?.flatten().find(|e| e.file_name().to_string_lossy().to_lowercase() == want)?;
-            cur = ent.path();
+    /// Open a regular asset strictly beneath a configured root. Every component is
+    /// resolved relative to an already-open directory with O_NOFOLLOW. A packaged
+    /// wallpaper cannot trick the renderer into reading an external file through a
+    /// symlink, including when a case-insensitive fallback lookup is required.
+    fn disk_file(root: &Path, name: &str) -> Option<File> {
+        let normalized = name.replace('\\', "/");
+        let components: Vec<&str> = normalized.split('/')
+            .filter(|part| !part.is_empty() && *part != ".").collect();
+        if components.is_empty() || components.iter().any(|part| *part == "..") {
+            return None;
         }
-        std::fs::read(cur).ok()
+        // Following a symlink for the configured root is intentional; following
+        // any symlink supplied inside the wallpaper or asset tree is not.
+        let mut dir = File::open(root).ok()?;
+        if !dir.metadata().ok()?.is_dir() { return None; }
+        let mut visible = root.to_path_buf();  // used for case-insensitive enumeration only
+        for (index, component) in components.iter().enumerate() {
+            let last = index + 1 == components.len();
+            let flags = libc::O_RDONLY | libc::O_CLOEXEC | libc::O_NOFOLLOW
+                | libc::O_NONBLOCK | if last { 0 } else { libc::O_DIRECTORY };
+            let open = |part: &str| -> Option<File> {
+                let c = CString::new(part).ok()?;
+                let fd = unsafe { libc::openat(dir.as_raw_fd(), c.as_ptr(), flags) };
+                if fd < 0 { None } else { Some(unsafe { File::from_raw_fd(fd) }) }
+            };
+            // Try the exact spelling first so ordinary lookups need no directory scan.
+            let exact = open(component);
+            let (next, actual) = if let Some(file) = exact {
+                (file, (*component).to_owned())
+            } else {
+                let desired = component.to_lowercase();
+                let entry = std::fs::read_dir(&visible).ok()?.flatten()
+                    .find(|entry| entry.file_name().to_string_lossy().to_lowercase() == desired)?;
+                let actual = entry.file_name().to_string_lossy().into_owned();
+                // Enumeration never authorizes a path on its own: the matching
+                // entry must still pass the descriptor-relative no-follow open.
+                (open(&actual)?, actual)
+            };
+            if last {
+                return next.metadata().ok()?.is_file().then_some(next);
+            }
+            visible.push(actual);
+            dir = next;
+        }
+        None
+    }
+    fn from_disk(root: &Path, name: &str) -> Option<Vec<u8>> {
+        let mut file = Self::disk_file(root, name)?;
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes).ok()?;
+        Some(bytes)
     }
     pub fn read(&self, name: &str) -> Option<Vec<u8>> {
         if let Some(p) = &self.pkg { if let Some(d) = p.get(name) { return Some(d.to_vec()); } }
@@ -107,7 +155,9 @@ impl Vfs {
         parse_json(&s)
     }
     pub fn exists(&self, name: &str) -> bool {
-        self.pkg.as_ref().map_or(false, |p| p.get(name).is_some()) || self.read(name).is_some()
+        self.pkg.as_ref().map_or(false, |p| p.get(name).is_some())
+            || Self::disk_file(&self.dir, name).is_some()
+            || self.assets.as_ref().is_some_and(|root| Self::disk_file(root, name).is_some())
     }
 }
 
@@ -134,6 +184,94 @@ mod tests {
         assert!(p.get("nope").is_none());
         assert_eq!(p.names.len(), 2);
     }
+    #[test]
+    fn case_insensitive_assets_still_work_and_existence_does_not_read() {
+        let root = std::env::temp_dir().join(format!("wallforge-vfs-case-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("MaTeRiAlS")).unwrap();
+        std::fs::write(root.join("MaTeRiAlS/TeXtUrE.TEX"), b"safe").unwrap();
+        let vfs = Vfs { pkg: None, dir: root.clone(), assets: None };
+        assert_eq!(vfs.read("materials/texture.tex").unwrap(), b"safe");
+        assert!(vfs.exists("MATERIALS/TEXTURE.TEX"));
+        assert!(vfs.read("materials/missing.tex").is_none());
+        assert!(!vfs.exists("materials/missing.tex"));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn external_symlinks_are_not_read_even_with_case_insensitive_lookup() {
+        use std::os::unix::fs::symlink;
+        let root = std::env::temp_dir().join(format!("wallforge-vfs-link-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let content = root.join("wallpaper");
+        let outside = root.join("outside");
+        std::fs::create_dir_all(content.join("Materials")).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("secret.txt"), b"private").unwrap();
+        symlink(outside.join("secret.txt"), content.join("Materials/direct.txt")).unwrap();
+        symlink(&outside, content.join("Materials/Linked")).unwrap();
+        std::fs::write(content.join("Materials/good.txt"), b"good").unwrap();
+        symlink(content.join("Materials/good.txt"), content.join("Materials/internal.txt")).unwrap();
+        let vfs = Vfs { pkg: None, dir: content.clone(), assets: None };
+        for name in ["Materials/direct.txt", "materials/DIRECT.txt",
+                     "Materials/Linked/secret.txt", "materials/linked/SECRET.TXT",
+                     "../outside/secret.txt", "Materials/../../outside/secret.txt"] {
+            assert!(vfs.read(name).is_none(), "escaped using {name}");
+            assert!(!vfs.exists(name), "stat escaped using {name}");
+        }
+        assert!(vfs.read("Materials/internal.txt").is_none(),
+                "even internal symlinks are rejected to avoid races");
+        // A configured root may itself be a symlink (Steam library location).
+        let alias = root.join("location");
+        symlink(&content, &alias).unwrap();
+        assert!(Vfs::from_disk(&alias, "Materials/direct.txt").is_none());
+        assert_eq!(Vfs::from_disk(&alias, "materials/GOOD.txt").unwrap(), b"good");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn assets_fallback_uses_case_insensitive_regular_files() {
+        let root = std::env::temp_dir().join(format!("wallforge-vfs-assets-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("wallpaper")).unwrap();
+        std::fs::create_dir_all(root.join("assets/ShAdErS")).unwrap();
+        std::fs::write(root.join("assets/ShAdErS/effect.frag"), b"shader").unwrap();
+        let vfs = Vfs { pkg: None, dir: root.join("wallpaper"), assets: Some(root.join("assets")) };
+        assert_eq!(vfs.read("shaders/EFFECT.FRAG").unwrap(), b"shader");
+        assert!(vfs.exists("SHADERS/EFFECT.frag"));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlink_archive_is_not_loaded_and_fifo_does_not_block() {
+        use std::os::unix::fs::symlink;
+        let root = std::env::temp_dir().join(format!("wallforge-vfs-archive-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("scene")).unwrap();
+        let archive = root.join("valid.pkg");
+        std::fs::write(&archive, build(&[("scene.json", b"{}".to_vec())])).unwrap();
+        symlink(&archive, root.join("scene/scene.pkg")).unwrap();
+        let vfs = Vfs::open(&root.join("scene"), Some(root.join("assets"))).unwrap();
+        assert!(vfs.pkg.is_none(), "a symlinked archive must not be followed");
+        let fifo = root.join("scene/gifscene.pkg");
+        let c = CString::new(std::os::unix::ffi::OsStrExt::as_bytes(fifo.as_os_str())).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+        let vfs = Vfs::open(&root.join("scene"), Some(root.join("assets"))).unwrap();
+        assert!(vfs.pkg.is_none());
+        assert!(!vfs.exists("gifscene.pkg"), "FIFOs must not be treated as assets");
+        assert!(vfs.read("gifscene.pkg").is_none());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn huge_declared_entry_count_in_tiny_archive_is_rejected() {
+        let mut archive = build(&[]);
+        archive[12..16].copy_from_slice(&900_000u32.to_le_bytes());
+        assert!(matches!(Pkg::parse(archive), Err(e) if e.contains("entry table")));
+    }
+
     #[test]
     fn rejects_garbage() {
         assert!(Pkg::parse(vec![1, 2, 3]).is_err());

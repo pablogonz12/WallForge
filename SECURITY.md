@@ -6,7 +6,7 @@ their JavaScript. That makes it worth reporting quickly if something in that pat
 ## Reporting a vulnerability
 
 Use **GitHub's private vulnerability reporting**:
-<https://github.com/pgm1207/WallForge/security/advisories/new> — it opens a private thread with the maintainer and
+<https://github.com/pablogonz12/WallForge/security/advisories/new> — it opens a private thread with the maintainer and
 keeps the report out of the public issue tracker until there is a fix.
 
 Please include: the version (`wallforge --doctor` prints it), the wallpaper or file type involved, what you expected and

@@ -9,7 +9,7 @@ import subprocess
 
 
 def _run(cmd: list[str]) -> str:
-    return subprocess.run(cmd, capture_output=True, text=True, timeout=5).stdout
+    return subprocess.run(cmd, capture_output=True, text=True, timeout=5, check=True).stdout
 
 
 def make_ident(make="", model="", serial="") -> str:
@@ -27,10 +27,13 @@ def _niri():
     data = json.loads(_run(["niri", "msg", "-j", "outputs"]))
     res = []
     for name, o in data.items():
-        lg = o.get("logical") or {}
-        mode = next((m for m in o.get("modes", []) if m.get("is_preferred")), {})
-        res.append({"name": name, "width": lg.get("width") or mode.get("width", 0),
-                    "height": lg.get("height") or mode.get("height", 0),
+        lg = o.get("logical")
+        # Mode zero is valid. A preferred mode is not evidence that an output is enabled.
+        if o.get("current_mode") is None or not isinstance(lg, dict):
+            continue
+        if lg.get("width", 0) <= 0 or lg.get("height", 0) <= 0:
+            continue
+        res.append({"name": name, "width": lg["width"], "height": lg["height"],
                     "ident": make_ident(o.get("make"), o.get("model"), o.get("serial"))})
     return res
 
@@ -121,25 +124,27 @@ _BACKENDS = (("niri", _niri), ("hyprctl", _hypr), ("swaymsg", _sway), ("wlr-rand
 
 
 def outputs() -> list[dict]:
+    return query_outputs() or []
+
+
+def query_outputs() -> list[dict] | None:
+    """Active outputs, including a successful empty list; None when no backend can answer."""
     if "GNOME" in os.environ.get("XDG_CURRENT_DESKTOP", "").upper():
         try:
-            res = _mutter()
-            if res:
-                return _tag(res)
+            return _tag(_mutter())
         except Exception:
             pass
     for exe, fn in _BACKENDS:
         if shutil.which(exe):
             try:
-                res = fn()
-                if res:
-                    return _tag(res)
+                # A successful empty reply means all outputs are disabled, not backend failure.
+                return _tag(fn())
             except Exception:
                 continue
     try:
         return _tag(_gdk())
     except Exception:
-        return []
+        return None
 
 
 def _tag(res: list[dict]) -> list[dict]:

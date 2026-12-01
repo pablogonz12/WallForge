@@ -62,3 +62,42 @@ class NextItemTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class PlanTests(unittest.TestCase):
+    def test_preload_choice_is_consumed_without_another_random_pick(self):
+        from unittest import mock
+        pool = [item(i) for i in range(6)]
+        rng = mock.Mock()
+        rng.choice.side_effect = lambda options: options[-1]
+        current = {"DP": "0", "HDMI": "1"}
+        first = rotation.plan(pool, current, current, rng=rng)
+        rng.reset_mock()
+        second = rotation.plan(pool, current, current, previous={o: i.id for o, i in first.items()}, rng=rng)
+        self.assertEqual(first, second)
+        rng.choice.assert_not_called()
+        self.assertEqual(len({i.id for i in first.values()}), 2)
+        self.assertFalse(set(current.values()) & {i.id for i in first.values()})
+
+    def test_removed_or_filtered_item_invalidates_plan(self):
+        result = rotation.plan([item(1), item(2)], {"DP": "1"}, ["DP"], previous={"DP": "removed"}, shuffle=False)
+        self.assertEqual(result["DP"].id, "2")
+
+    def test_same_wallpaper_policy_reuses_one_choice_for_every_output(self):
+        result = rotation.plan([item(1), item(2), item(3)], {"DP": "1", "HDMI": "2"}, ["DP", "HDMI"],
+                               previous={"HDMI": "3"}, per_output=False)
+        self.assertEqual({o: i.id for o, i in result.items()}, {"DP": "3", "HDMI": "3"})
+
+    def test_changed_assignment_invalidates_now_current_plan(self):
+        result = rotation.plan([item(1), item(2)], {"DP": "2"}, ["DP"], previous={"DP": "2"}, shuffle=False)
+        self.assertEqual(result["DP"].id, "1")
+
+    def test_full_pool_can_swap_two_current_displays(self):
+        selected = rotation.plan([item(1), item(2)], {"DP": "1", "HDMI": "2"},
+                                 ["DP", "HDMI"], per_output=True, shuffle=False)
+        self.assertEqual({name: choice.id for name, choice in selected.items()}, {"DP": "2", "HDMI": "1"})
+
+    def test_empty_or_single_item_pool_is_safe(self):
+        self.assertEqual(rotation.plan([], {"DP": "1"}, ["DP"]), {})
+        result = rotation.plan([item(1)], {"DP": "1", "HDMI": "1"}, ["DP", "HDMI"])
+        self.assertEqual({o: i.id for o, i in result.items()}, {"DP": "1", "HDMI": "1"})

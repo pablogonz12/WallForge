@@ -261,12 +261,12 @@ class Supervisor:
             if layers is not None:
                 self._guard(cfg, name, iid, layers, now)
         # unplugged: stop its renderer (the saved assignment stays)
-        if live:
-            names = {o["name"] for o in live}
-            for name in list(saved):
-                if name not in names and self.eng.alive_fast(name):
-                    self.eng.stop(name)
-                    log.info("%s: output gone, stopped its renderer", name)
+        # tick receives only successful snapshots; an empty one means every output was disabled.
+        names = {o["name"] for o in live}
+        for name in list(saved):
+            if name not in names and self.eng.alive_fast(name):
+                self.eng.stop(name)
+                log.info("%s: output gone, stopped its renderer", name)
 
     def wait_hint(self, cfg, live: list[dict], normal: float) -> float:
         """How long the loop may sleep: short while a wanted renderer is down and due (or about to be), else ``normal``."""
@@ -389,8 +389,8 @@ def main() -> int:
                 sup.busy_until = max(sup.busy_until, time.monotonic() + FAST_FOR)
         except OSError:
             pass
-        live = monitors.outputs()
-        if live:
+        live = monitors.query_outputs()
+        if live is not None:
             seen_outputs, empty_since = True, None
             live.sort(key=lambda o: o["name"])
             if [(o["name"], o.get("ident")) for o in live] != [(o["name"], o.get("ident")) for o in (last_live or [])]:
@@ -407,6 +407,7 @@ def main() -> int:
             except Exception:
                 log.exception("tick failed")
         else:
+            live = []
             now = time.monotonic()
             empty_since = empty_since or now
             if (not seen_outputs and now - t0 > WAIT_DISPLAY) or (seen_outputs and now - empty_since > 60):

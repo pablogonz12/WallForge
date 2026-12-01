@@ -1,6 +1,7 @@
 """Start WallForge's session daemon (``wallforge --daemon``) at login, by every mechanism the desktops offer.
 
-The daemon holds a lock, so several mechanisms can be on at once: the first one wins, the rest exit at once.
+Desktop hooks request the systemd unit when the user manager is available. A direct daemon is the fallback.
+The daemon also holds a singleton lock, including on desktops without systemd.
   * systemd user unit  - graphical-session.target (niri-session, uwsm, KDE, GNOME, ...), restarted if it dies
   * XDG autostart      - GNOME, KDE, anything with dex/xdg-autostart
   * niri               - spawn-at-startup in the managed niri/wallforge.kdl (niri ignores XDG autostart)
@@ -30,13 +31,31 @@ def daemon_cmd() -> list[str]:
     return [launcher(), "--daemon"]
 
 
+def session_cmd() -> list[str]:
+    return [launcher(), "--session-start"]
+
+
+def start_session() -> int:
+    """Prefer one supervised owner even when several desktop startup hooks fire."""
+    if systemd_available():
+        names = [key for key in ("WAYLAND_DISPLAY", "DISPLAY", "XDG_CURRENT_DESKTOP", "XDG_SESSION_TYPE",
+                                  "NIRI_SOCKET", "SWAYSOCK", "HYPRLAND_INSTANCE_SIGNATURE") if key in os.environ]
+        if names:
+            _systemctl("import-environment", *names)
+        result = _systemctl("start", UNIT)
+        if result is not None and result.returncode == 0:
+            return 0
+    from . import daemon
+    return daemon.main()
+
+
 def _quote(a: str) -> str:
     return '"' + a.replace("\\", "\\\\").replace('"', '\\"') + '"' if any(c in a for c in " \t\"'\\") else a
 
 
 def unit_text() -> str:
     return ("[Unit]\nDescription=WallForge live wallpapers (session daemon)\n"
-            "Documentation=https://github.com/pgm1207/WallForge\n"
+            "Documentation=https://github.com/pablogonz12/WallForge\n"
             "PartOf=graphical-session.target\nAfter=graphical-session.target\n\n"
             "[Service]\nType=simple\n"
             f"ExecStart={' '.join(_quote(a) for a in daemon_cmd())}\n"
@@ -49,7 +68,7 @@ def unit_text() -> str:
 def xdg_text() -> str:
     """The autostart entry. Same file name as the old ``--restore`` one, so it is rewritten in place (no duplicate)."""
     return ("[Desktop Entry]\nType=Application\nName=WallForge (session daemon)\n"
-            f"Exec={' '.join(_quote(a) for a in daemon_cmd())}\nIcon=dev.wallforge.Wallforge\nNoDisplay=true\n"
+            f"Exec={' '.join(_quote(a) for a in session_cmd())}\nIcon=dev.wallforge.Wallforge\nNoDisplay=true\n"
             "X-GNOME-Autostart-enabled=true\n")
 
 
@@ -85,12 +104,12 @@ def desktop() -> str:
 
 
 def niri_spawn() -> list[str] | None:
-    return daemon_cmd() if "niri" in desktop() or os.environ.get("NIRI_SOCKET") else None
+    return session_cmd() if "niri" in desktop() or os.environ.get("NIRI_SOCKET") else None
 
 
 def config_hint() -> str:
     """For compositors that need a line in their own config (Hyprland, sway). Empty when none is needed or it is there."""
-    cmd = " ".join(_quote(a) for a in daemon_cmd())
+    cmd = " ".join(_quote(a) for a in session_cmd())
     d = desktop()
     for name, rel, line in (("hyprland", "hypr/hyprland.conf", f"exec-once = {cmd}"), ("sway", "sway/config", f"exec {cmd}")):
         if name in d or (name == "sway" and os.environ.get("SWAYSOCK")):

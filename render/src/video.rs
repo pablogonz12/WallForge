@@ -310,7 +310,54 @@ impl RgbaDec {
     }
 }
 
-struct Shared { latest: std::sync::Mutex<(Vec<u8>, u64)>, stop: std::sync::atomic::AtomicBool }
+struct PlaybackClock { elapsed: std::time::Duration, since: std::time::Instant, paused: bool, stop: bool }
+impl PlaybackClock {
+    fn new(now: std::time::Instant) -> Self { Self { elapsed: std::time::Duration::ZERO, since: now, paused: false, stop: false } }
+    fn time(&self, now: std::time::Instant) -> std::time::Duration {
+        self.elapsed + if self.paused { std::time::Duration::ZERO } else { now.saturating_duration_since(self.since) }
+    }
+    fn pause(&mut self, paused: bool, now: std::time::Instant) {
+        if paused == self.paused { return; }
+        self.elapsed = self.time(now); self.since = now; self.paused = paused;
+    }
+}
+
+struct Shared {
+    latest: std::sync::Mutex<(Vec<u8>, u64)>,
+    clock: std::sync::Mutex<PlaybackClock>,
+    wake: std::sync::Condvar,
+    #[cfg(test)] decoded: std::sync::atomic::AtomicU64,
+}
+impl Shared {
+    fn new() -> Self {
+        Self { latest: std::sync::Mutex::new((Vec::new(), 0)), clock: std::sync::Mutex::new(PlaybackClock::new(std::time::Instant::now())),
+               wake: std::sync::Condvar::new(), #[cfg(test)] decoded: std::sync::atomic::AtomicU64::new(0) }
+    }
+    fn wait_until(&self, due: Option<std::time::Duration>) -> bool {
+        let mut clock = self.clock.lock().unwrap();
+        loop {
+            if clock.stop { return false; }
+            if clock.paused { clock = self.wake.wait(clock).unwrap(); continue; }
+            let Some(due) = due else { return true; };
+            let remain = due.saturating_sub(clock.time(std::time::Instant::now()));
+            if remain.is_zero() { return true; }
+            clock = self.wake.wait_timeout(clock, remain).unwrap().0;
+        }
+    }
+    fn elapsed(&self) -> std::time::Duration { self.clock.lock().unwrap().time(std::time::Instant::now()) }
+    fn reset_time(&self) {
+        let mut clock = self.clock.lock().unwrap();
+        clock.elapsed = std::time::Duration::ZERO; clock.since = std::time::Instant::now();
+    }
+    fn pause(&self, paused: bool) {
+        let mut clock = self.clock.lock().unwrap();
+        if clock.paused != paused {
+            clock.pause(paused, std::time::Instant::now());
+            self.wake.notify_all();
+        }
+    }
+    fn stop(&self) { self.clock.lock().unwrap().stop = true; self.wake.notify_all(); }
+}
 
 /// A looping video that feeds one GL texture. Live: a decode thread paces itself at the video's frame rate and
 /// publishes the newest frame. Screenshot (fixed time): decodes synchronously to the requested time.
@@ -333,11 +380,12 @@ impl VideoTex {
             gl::TexParameteri(gl::TEXTURE_2D, gl::TEXTURE_WRAP_S, c); gl::TexParameteri(gl::TEXTURE_2D, gl::TEXTURE_WRAP_T, c);
             gl::TexImage2D(gl::TEXTURE_2D, 0, gl::RGBA8 as i32, w as i32, h as i32, 0, gl::RGBA, gl::UNSIGNED_BYTE, dec.rgba.as_ptr() as *const _);
         }
-        let mut v = VideoTex { tex, w, h, dec: None, shared: std::sync::Arc::new(Shared { latest: std::sync::Mutex::new((Vec::new(), 0)), stop: Default::default() }), thread: None, seen: 0 };
+        let mut v = VideoTex { tex, w, h, dec: None, shared: std::sync::Arc::new(Shared::new()), thread: None, seen: 0 };
         v.dec = Some(dec);
         Ok(v)
     }
     pub fn size(&self) -> (u32, u32) { (self.w, self.h) }
+    pub fn set_paused(&self, paused: bool) { self.shared.pause(paused); }
 
     fn upload(&self, px: &[u8]) {
         unsafe {
@@ -354,22 +402,19 @@ impl VideoTex {
         }
         if self.thread.is_none() {
             let Some(d) = self.dec.take() else { return };
+            self.shared.reset_time();
             let (sh, d0) = (self.shared.clone(), SendBox(d));
             self.thread = Some(std::thread::spawn(move || {
                 let d0 = d0; let mut d = d0.0; // (whole-struct capture so the Send wrapper applies)
-                let start = std::time::Instant::now();
                 let base = d.n;
-                while !sh.stop.load(std::sync::atomic::Ordering::Relaxed) {
+                while sh.wait_until(None) {
                     if !d.decode() { break; }
+                    #[cfg(test)] sh.decoded.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                     let due = std::time::Duration::from_secs_f64((d.n - base) as f64 / d.fps);
-                    let now = start.elapsed();
+                    let now = sh.elapsed();
                     if now > due + std::time::Duration::from_secs_f64(1.5 / d.fps) { continue; } // behind: drop the frame unconverted
                     d.convert();
-                    while !sh.stop.load(std::sync::atomic::Ordering::Relaxed) {
-                        let e = start.elapsed();
-                        if e >= due { break; }
-                        std::thread::sleep((due - e).min(std::time::Duration::from_millis(20)));
-                    }
+                    if !sh.wait_until(Some(due)) { break; }
                     let mut g = sh.latest.lock().unwrap();
                     g.0.clear(); g.0.extend_from_slice(&d.rgba); g.1 += 1;
                 }
@@ -382,7 +427,67 @@ impl VideoTex {
 
 impl Drop for VideoTex {
     fn drop(&mut self) {
-        self.shared.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        self.shared.stop();
         if let Some(t) = self.thread.take() { let _ = t.join(); }
     }
+}
+
+#[cfg(test)]
+mod pause_tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+    #[test]
+    fn media_clock_excludes_paused_time_and_handles_repeated_updates() {
+        let now = Instant::now();
+        let mut clock = PlaybackClock::new(now);
+        clock.pause(true, now + Duration::from_secs(2));
+        clock.pause(true, now + Duration::from_secs(10));
+        assert_eq!(clock.time(now + Duration::from_secs(100)), Duration::from_secs(2));
+        clock.pause(false, now + Duration::from_secs(100));
+        assert_eq!(clock.time(now + Duration::from_secs(103)), Duration::from_secs(5));
+    }
+    #[test]
+    fn stop_wakes_a_paused_worker() {
+        let shared = std::sync::Arc::new(Shared::new());
+        shared.pause(true);
+        let child = shared.clone();
+        let worker = std::thread::spawn(move || child.wait_until(None));
+        shared.stop();
+        assert!(!worker.join().unwrap());
+    }
+}
+
+/// Runs inside the existing opt-in surfaceless test, with its context current.
+#[cfg(test)]
+pub(crate) fn verify_embedded_pause() {
+    use std::time::{Duration, Instant};
+    use std::sync::atomic::Ordering;
+    let path = std::env::temp_dir().join(format!("wf-embedded-pause-{}.mp4", std::process::id()));
+    let result = std::process::Command::new("ffmpeg").args(["-v", "error", "-y", "-f", "lavfi", "-i", "testsrc=size=16x16:rate=30",
+        "-t", "0.4", "-c:v", "mpeg4"]).arg(&path).status().unwrap();
+    assert!(result.success());
+    let bytes = std::fs::read(&path).unwrap(); let _ = std::fs::remove_file(&path);
+    let mut video = VideoTex::open(&bytes, (16, 16), true, false).unwrap();
+    let texture = video.tex;
+    video.set_paused(true);
+    video.update(None);
+    std::thread::sleep(Duration::from_millis(80));
+    assert_eq!(video.shared.decoded.load(Ordering::SeqCst), 0, "initially hidden video must not start decoding");
+    for _ in 0..3 {
+        let before = video.shared.decoded.load(Ordering::SeqCst);
+        video.set_paused(false);
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while video.shared.decoded.load(Ordering::SeqCst) <= before && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(video.shared.decoded.load(Ordering::SeqCst) > before, "video did not resume");
+        video.set_paused(true);
+        // Allow one already in-flight decode to finish before measuring the stable paused state.
+        std::thread::sleep(Duration::from_millis(80));
+        let paused = video.shared.decoded.load(Ordering::SeqCst);
+        std::thread::sleep(Duration::from_millis(120));
+        assert_eq!(video.shared.decoded.load(Ordering::SeqCst), paused, "decoder ran during presentation pause");
+    }
+    drop(video); // must also wake and join a paused worker
+    unsafe { gl::DeleteTextures(1, &texture); } // normally owned by Engine
 }

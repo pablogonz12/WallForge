@@ -2,7 +2,10 @@
 from __future__ import annotations
 
 import json
+import os
 import re
+import stat
+import struct
 import sys
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -10,6 +13,9 @@ from pathlib import Path
 from . import paths
 
 TYPES = ("scene", "video", "web", "application")
+MAX_PROJECT_JSON_BYTES = 8 * 1024 * 1024
+MAX_SCENE_JSON_BYTES = 64 * 1024 * 1024
+MAX_PKG_ENTRIES = 100_000
 
 
 @dataclass
@@ -55,7 +61,7 @@ class Item:
         """Effective wallpaper kind for UI filtering."""
         if self.is_preset:
             base = _load_json(self.run_dir / "project.json")
-            return (base.get("type") or "unknown").lower() if base else "unknown"
+            return (_text(base.get("type")) or "unknown").lower() if isinstance(base, dict) else "unknown"
         return self.type
 
     @property
@@ -114,10 +120,31 @@ class Item:
         return val
 
 
+def _metadata_file(path: Path):
+    """Open regular metadata, never a symlink or FIFO masquerading as JSON/package data."""
+    fd = os.open(path, os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW | os.O_NONBLOCK)
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            os.close(fd)
+            return None
+        return os.fdopen(fd, "rb")
+    except BaseException:
+        os.close(fd)
+        raise
+
+
 def _load_json(path: Path):
     try:
-        with open(path, encoding="utf-8", errors="replace") as fh:
-            return json.load(fh)
+        stream = _metadata_file(path)
+        if stream is None:
+            return None
+        with stream:
+            if os.fstat(stream.fileno()).st_size > MAX_PROJECT_JSON_BYTES:
+                return None
+            data = stream.read(MAX_PROJECT_JSON_BYTES + 1)
+            if len(data) > MAX_PROJECT_JSON_BYTES:
+                return None
+        return json.loads(data.decode("utf-8", errors="replace"))
     except Exception:
         return None
 
@@ -197,36 +224,57 @@ def _item(d: Path, raw: dict) -> Item:
 
 
 def _scene_json(run_dir: Path):
-    """Read scene.json from scene.pkg (header + one entry; the pkg can be hundreds of MB) or from disk."""
+    """Read only scene.json from an archive's validated index, without reading all of scene.pkg."""
     loose = run_dir / "scene.json"
     if loose.is_file():
+        # _load_json rejects symlinks and non-regular files, even when is_file follows them.
         return _load_json(loose)
-    pkg = run_dir / "scene.pkg"
-    if not pkg.is_file():
-        return None
     try:
-        import struct
-        with open(pkg, "rb") as f:
-            def s():
-                n = struct.unpack("<i", f.read(4))[0]
-                if not 0 <= n < 4096:
-                    raise ValueError
-                return f.read(n)
-            s()
-            count = struct.unpack("<i", f.read(4))[0]
-            ents = []
+        stream = _metadata_file(run_dir / "scene.pkg")
+        if stream is None:
+            return None
+        with stream as f:
+            total = os.fstat(f.fileno()).st_size
+
+            def u32():
+                data = f.read(4)
+                if len(data) != 4:
+                    raise ValueError("truncated package index")
+                return struct.unpack("<I", data)[0]
+
+            def string():
+                n = u32()
+                if n > 4096:
+                    raise ValueError("implausible package path")
+                data = f.read(n)
+                if len(data) != n:
+                    raise ValueError("truncated package path")
+                return data
+
+            if not string().startswith(b"PKGV"):
+                return None
+            count = u32()
+            if count > MAX_PKG_ENTRIES or count > max(0, total - f.tell()) // 12:
+                return None
+            selected = None
             for _ in range(count):
-                name = s()
-                off, size = struct.unpack("<ii", f.read(8))
-                ents.append((name, off, size))
+                name = string()
+                offset, size = u32(), u32()
+                if name.lower() == b"scene.json":
+                    selected = (offset, size)
+            if selected is None:
+                return None
             base = f.tell()
-            for name, off, size in ents:
-                if name == b"scene.json":
-                    f.seek(base + off)
-                    return json.loads(f.read(size))
+            offset, size = selected
+            if size > MAX_SCENE_JSON_BYTES or base + offset + size > total:
+                return None
+            f.seek(base + offset)
+            data = f.read(size)
+            if len(data) != size:
+                return None
+            return json.loads(data)
     except Exception:
         return None
-    return None
 
 
 def _check_scene(item: Item):
@@ -236,7 +284,11 @@ def _check_scene(item: Item):
     sc = _scene_json(item.run_dir)
     if not isinstance(sc, dict):
         return
-    proj = (sc.get("general") or {}).get("orthogonalprojection")
+    general = sc.get("general")
+    if not isinstance(general, dict):
+        item.broken = "Invalid scene: general must be an object"
+        return
+    proj = general.get("orthogonalprojection")
     if not isinstance(proj, dict) or not sc.get("camera"):
         item.broken = "3D scene: not supported by the Linux engine"
         return

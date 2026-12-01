@@ -75,6 +75,19 @@ class ChecksTests(unittest.TestCase):
 
 
 
+class WebOnlyRendererTests(unittest.TestCase):
+    def test_explicit_managed_web_only_does_not_fail_doctor(self):
+        from unittest import mock
+
+        from wallforge import deploy
+        root = Path("/synthetic/installation")
+        with mock.patch.object(doctor, "__file__", str(root / "wallforge/doctor.py")), \
+                mock.patch.object(doctor.paths, "find_render", return_value=None), \
+                mock.patch.object(deploy, "metadata",
+                                  return_value={"prefix": str(root), "renderer": {"mode": "web-only"}}):
+            self.assertEqual(doctor._renderer()[0], doctor.OK)
+
+
 class ConfigCheckTests(unittest.TestCase):
     def check(self, text):
         import tempfile

@@ -3,8 +3,8 @@
 <h3 align="center">Your Wallpaper Engine library, running natively on Wayland.<br>One small Rust renderer. No Wine, no second engine.</h3>
 
 <p align="center">
-  <a href="https://github.com/pgm1207/WallForge/actions/workflows/ci.yml"><img src="https://github.com/pgm1207/WallForge/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
-  <a href="https://github.com/pgm1207/WallForge/releases/latest"><img src="https://img.shields.io/github/v/release/pgm1207/WallForge?color=blue" alt="Latest release"></a>
+  <a href="https://github.com/pablogonz12/WallForge/actions/workflows/ci.yml"><img src="https://github.com/pablogonz12/WallForge/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
+  <a href="https://github.com/pablogonz12/WallForge/releases/latest"><img src="https://img.shields.io/github/v/release/pablogonz12/WallForge?color=blue" alt="Latest release"></a>
   <img src="https://img.shields.io/badge/license-MIT-green" alt="MIT license">
   <a href="https://pablogonz12.github.io/WallForge/"><img src="https://img.shields.io/badge/Arch-pacman%20repo-blue" alt="Arch pacman repository"></a>
   <img src="https://img.shields.io/badge/Wayland-layer--shell-6e56cf" alt="Wayland layer-shell">
@@ -14,7 +14,7 @@
 <p align="center"><img src="assets/demo-app.gif" alt="WallForge on niri: opening the library and switching between Wallpaper Engine wallpapers" width="760"></p>
 
 <p align="center"><sub>WallForge on niri: opening the library and switching wallpapers.<br>
-<a href="https://github.com/pgm1207/WallForge/releases/download/v0.7.0/demo-app.mp4">Same clip as video (mp4, 1080p60, 18 s)</a></sub></p>
+<a href="https://github.com/pablogonz12/WallForge/releases/download/v0.7.0/demo-app.mp4">Same clip as video (mp4, 1080p60, 18 s)</a></sub></p>
 
 **WallForge** is a GTK4 / libadwaita app *and* the renderer behind it. It plays the
 [Wallpaper Engine](https://store.steampowered.com/app/431960/) wallpapers you already own on any Wayland desktop with
@@ -28,7 +28,7 @@ SigLevel = Optional
 Server = https://pablogonz12.github.io/WallForge/arch/x86_64
 EOF
 grep -q wallforge.conf /etc/pacman.conf || echo 'Include = /etc/pacman.d/wallforge.conf' | sudo tee -a /etc/pacman.conf
-sudo pacman -Sy wallforge && wallforge
+sudo pacman -Syu wallforge && wallforge
 ```
 
 Everywhere else, [build from source](#from-source): it takes about a minute of compiling. You need to own Wallpaper
@@ -36,7 +36,7 @@ Engine on Steam for the Workshop library and its shared assets; WallForge never 
 
 **Works on:** niri (tested), KDE Plasma on KWin 6.8 (tested), GNOME Shell 51 via the bundled extension (tested, video
 wallpapers). Hyprland, Sway, river, Wayfire and labwc should work through `wlr-layer-shell` but are not tested yet:
-[reports welcome](https://github.com/pgm1207/WallForge/issues?q=is%3Aopen+label%3A%22good+first+issue%22). Wayland only.
+[reports welcome](https://github.com/pablogonz12/WallForge/issues?q=is%3Aopen+label%3A%22good+first+issue%22). Wayland only.
 
 **Contents** · [Why](#why-wallforge) · [What it plays](#what-it-plays) · [Screenshots](#screenshots) ·
 [Performance](#performance) · [Rotation](#rotation) · [Features](#features) · [Install](#install) ·
@@ -82,7 +82,7 @@ still approximate, is in [docs/compatibility.md](docs/compatibility.md).
 <p align="center"><img src="assets/demo.gif" alt="A scene wallpaper with a fluid-simulation effect, rendered live by WallForge" width="760"></p>
 
 <p align="center"><sub>Recorded from the renderer: a Wallpaper Engine scene with a multi-pass fluid simulation, no post-processing.<br>
-<a href="https://github.com/pgm1207/WallForge/releases/download/v0.7.0/demo.mp4">Same clip as video (mp4, 5 s)</a></sub></p>
+<a href="https://github.com/pablogonz12/WallForge/releases/download/v0.7.0/demo.mp4">Same clip as video (mp4, 5 s)</a></sub></p>
 
 ## Performance
 
@@ -186,7 +186,7 @@ SigLevel = Optional
 Server = https://pablogonz12.github.io/WallForge/arch/x86_64
 EOF
 grep -q wallforge.conf /etc/pacman.conf || echo 'Include = /etc/pacman.d/wallforge.conf' | sudo tee -a /etc/pacman.conf
-sudo pacman -Sy wallforge
+sudo pacman -Syu wallforge
 ```
 
 Those packages are unsigned and the repository sets `SigLevel = Optional`; if you sign your own repositories, build
@@ -202,39 +202,49 @@ registrations from time to time); build it with `makepkg -si` from that folder i
 ```bash
 # Arch / CachyOS
 sudo pacman -S python-gobject gtk4 libadwaita python-pillow python-aiohttp ffmpeg libva rust clang \
-               webkitgtk-6.0 gtk4-layer-shell rsync
-git clone https://github.com/pgm1207/WallForge
+               webkitgtk-6.0 gtk4-layer-shell
+git clone https://github.com/pablogonz12/WallForge
 cd WallForge
-./install.sh        # builds the renderer (about a minute), adds a menu entry and icon
-./wallforge.sh
+./install.sh        # builds and validates a candidate, then activates it
+"$HOME/.local/bin/wallforge"
 ```
 
-`install.sh` installs into `~/.local/opt/wallforge`, adds a `wallforge` command, the menu entry and the login
-service, and builds the renderer. It uses `rsync` to copy files from the checkout into the install directory.
-The checkout stays the source of truth, so updates keep working.
+`install.sh` builds a separate candidate, checks Python imports and a generated renderer scene, and activates the
+complete app/renderer pair at `~/.local/opt/wallforge`. The development checkout is not changed. Existing installs
+are kept as sibling `wallforge.backup-*` directories, including all Git history and local files. The installer adds
+the launcher, menu entry, icons and extension after activation. The app reconciles login entries according to the
+*Restore at login* setting. Python 3.11+ and Linux atomic directory-exchange support are required; `rsync` is not.
+See [installation transactions](docs/installation-transactions.md) for recovery, rollback and limits.
 
 ### Update
 
-One line, from anywhere; it updates the installed copy, rebuilds the renderer and restarts a running session:
+One line, from anywhere; it downloads a separate source, builds and validates it, then activates the complete installation:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/pgm1207/WallForge/main/update.sh | bash
+curl -fsSL https://raw.githubusercontent.com/pablogonz12/WallForge/main/update.sh | bash
 ```
 
 Or, from a checkout you keep:
 
 ```bash
-git pull && ./install.sh --from-git
+./install.sh --from-git
 ```
 
-`install.sh --no-build` skips the renderer build and keeps the installed binary.
+Running processes are deliberately **not** restarted by the installer. Restart the app and session daemon before
+using `wallforge --reload` to replace already-running renderers. This separates on-disk activation from live rollout.
+
+`install.sh --no-build` is permitted only when an installed renderer's source fingerprint and binary checksum match
+its recorded metadata and the candidate renderer source. An unknown legacy binary must be rebuilt. `--web-only`
+explicitly omits the native renderer. `--rollback /path/to/wallforge.backup-...` validates and restores a retained
+installation; `--recover` undoes an interrupted activation. Neither command changes wallpaper settings or restarts
+running processes. These staged-update commands refuse source revisions that predate the new deployment helper.
 
 On other distributions, install the same pieces from your package manager:
 
 | Distribution | Packages |
 |---|---|
-| Fedora | `python3-gobject gtk4 libadwaita python3-pillow python3-aiohttp ffmpeg-free rust cargo clang libva-devel mesa-libEGL webkitgtk6.0 gtk4-layer-shell rsync` |
-| Debian 13+ / recent Ubuntu | `python3-gi gir1.2-gtk-4.0 gir1.2-adw-1 python3-pil python3-aiohttp ffmpeg cargo clang libva-dev libegl1 rsync`, plus `libgtk4-layer-shell0 gir1.2-gtk4layershell-1.0` for web wallpapers |
+| Fedora | `python3-gobject gtk4 libadwaita python3-pillow python3-aiohttp ffmpeg-free rust cargo clang libva-devel mesa-libEGL webkitgtk6.0 gtk4-layer-shell` |
+| Debian 13+ / recent Ubuntu | `python3-gi gir1.2-gtk-4.0 gir1.2-adw-1 python3-pil python3-aiohttp ffmpeg cargo clang libva-dev libegl1`, plus `libgtk4-layer-shell0 gir1.2-gtk4layershell-1.0` for web wallpapers |
 
 Names drift between releases and only the Arch list is exercised in CI, so run `wallforge --doctor` afterwards: it
 names whichever piece is missing instead of making you guess.
@@ -329,10 +339,11 @@ The renderer and the web player can also be run on their own; see [`render/READM
 
 ## Updates
 
-WallForge checks GitHub at start and every few hours (switch it off in Settings > Updates). A git clone updates
-itself: it pulls the new version in the background (`git pull --ff-only`), checks that it loads, rolls back if it
-does not, then offers "Restart now". Local edits in the folder are never overwritten. A package install only tells
-you and leaves the update to your package manager.
+WallForge checks GitHub at start and every few hours (switch it off in Settings > Updates). Managed source
+installations and clean legacy `main` checkouts update through the same staging and validation path as the installer,
+not an in-place Git pull. Modified or divergent sources and development branches are not automatically replaced.
+An unknown installed revision is reported as unknown, not as up to date. After activation, restart the application
+and session daemon, then reload wallpapers. Package installations remain the package manager's responsibility.
 
 ## FAQ
 
@@ -369,7 +380,7 @@ wallforge --daemon` (Hyprland) or `exec wallforge --daemon` (sway) to your confi
 ## When a wallpaper looks wrong
 
 Scene wallpapers are the hard part, and some still render differently from Wallpaper Engine. Please
-[open an issue](https://github.com/pgm1207/WallForge/issues/new/choose) with the wallpaper's Workshop link (the share
+[open an issue](https://github.com/pablogonz12/WallForge/issues/new/choose) with the wallpaper's Workshop link (the share
 button copies it) and its log — Settings > Updates > **Copy diagnostics** puts the version, GPU, the renderer's report
 for that wallpaper and the last log lines on the clipboard in one click.
 
@@ -381,14 +392,14 @@ problems.
 
 What is next, roughly in order. Each item has an issue; a thumbs-up there is how priorities get decided.
 
-- [**Sound layers**](https://github.com/pgm1207/WallForge/issues/2): 25 of the 77 scenes in our test library carry sound objects that are silent today.
-- [**SceneScript**](https://github.com/pgm1207/WallForge/issues/3): run the scripts scenes use for clocks, media panels and scripted camera moves.
-- [**Puppet (mesh) animation**](https://github.com/pgm1207/WallForge/issues/4) for character scenes.
-- [**Bloom and HDR**](https://github.com/pgm1207/WallForge/issues/5): standard scene bloom is an LDR approximation; HDR and matching Wallpaper Engine's look remain unsupported.
-- [**More packages**](https://github.com/pgm1207/WallForge/issues/6): AUR (waiting on AUR registration), Flatpak, Fedora COPR.
+- [**Sound layers**](https://github.com/pablogonz12/WallForge/issues/2): 25 of the 77 scenes in our test library carry sound objects that are silent today.
+- [**SceneScript**](https://github.com/pablogonz12/WallForge/issues/3): run the scripts scenes use for clocks, media panels and scripted camera moves.
+- [**Puppet (mesh) animation**](https://github.com/pablogonz12/WallForge/issues/4) for character scenes.
+- [**Bloom and HDR**](https://github.com/pablogonz12/WallForge/issues/5): standard scene bloom is an LDR approximation; HDR and matching Wallpaper Engine's look remain unsupported.
+- [**More packages**](https://github.com/pablogonz12/WallForge/issues/6): AUR (waiting on AUR registration), Flatpak, Fedora COPR.
 
 Smaller tasks that fit a first contribution are labelled
-[good first issue](https://github.com/pgm1207/WallForge/issues?q=is%3Aopen+label%3A%22good+first+issue%22). No dates are
+[good first issue](https://github.com/pablogonz12/WallForge/issues?q=is%3Aopen+label%3A%22good+first+issue%22). No dates are
 promised. Contributions are welcome, from a Workshop link that renders wrong to a renderer fix;
 [CONTRIBUTING.md](CONTRIBUTING.md) shows how to build, test and where to start.
 

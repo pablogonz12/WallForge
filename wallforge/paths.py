@@ -105,12 +105,21 @@ def find_engine(configured: str = "") -> Path | None:
 def find_render(configured: str = "") -> Path | None:
     """Locate the native wallforge-render binary: source tree build, system install, PATH."""
     here = Path(__file__).resolve().parent
-    cands = [Path(configured) / "wallforge-render"] if configured else []
-    cands += [here.parent / "render/target/release/wallforge-render", here.parent / "wallforge-render",
-              Path("/usr/lib/wallforge/wallforge-render")]
-    w = shutil.which("wallforge-render")
-    if w:
-        cands.append(Path(w))
+    from . import deploy
+    record = deploy.metadata(here.parent)
+    if deploy.has_manifest(here.parent):
+        # Managed installs must never pair with an external binary, even when
+        # a user-configured renderer path is invalid or points elsewhere.
+        if record is None or record["renderer"].get("mode") == "web-only":
+            return None
+        cands = [here.parent / deploy.RENDERER]
+    else:
+        cands = [Path(configured) / "wallforge-render"] if configured else []
+        cands += [here.parent / "render/target/release/wallforge-render", here.parent / "wallforge-render",
+                  Path("/usr/lib/wallforge/wallforge-render")]
+        w = shutil.which("wallforge-render")
+        if w:
+            cands.append(Path(w))
     for c in cands:
         try:
             if c.is_file() and os.access(c, os.X_OK):

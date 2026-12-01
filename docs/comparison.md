@@ -56,7 +56,7 @@ These are real gaps, documented in [compatibility.md](compatibility.md):
 - **Standard scene bloom** is an independently implemented LDR approximation; HDR post-processing is unsupported.
 
 If a wallpaper matters to you and it looks wrong here, please
-[open an issue](https://github.com/pgm1207/WallForge/issues/new/choose) with its Workshop link — the compatibility
+[open an issue](https://github.com/pablogonz12/WallForge/issues/new/choose) with its Workshop link — the compatibility
 list is driven by what people actually use.
 
 ## Other tools people use

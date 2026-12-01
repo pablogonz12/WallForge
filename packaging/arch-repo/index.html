@@ -34,18 +34,18 @@ Server = https://pablogonz12.github.io/WallForge/arch/x86_64
 EOF
 grep -q wallforge.conf /etc/pacman.conf || echo 'Include = /etc/pacman.d/wallforge.conf' | sudo tee -a /etc/pacman.conf</code></pre>
   <p>Then install and keep it updated like any other package:</p>
-  <pre><code>sudo pacman -Sy wallforge</code></pre>
+  <pre><code>sudo pacman -Syu wallforge</code></pre>
   <p>Packages are unsigned; <code>SigLevel = Optional</code> accepts them without a key. If you prefer, build from
-  source with the <a href="https://github.com/pgm1207/WallForge#from-source">install script</a> instead.</p>
+  source with the <a href="https://github.com/pablogonz12/WallForge#from-source">install script</a> instead.</p>
 
   <h2>What is in here</h2>
   <p><code>arch/x86_64/</code> holds the package archive and the pacman database, rebuilt on every release.
   The newest three versions are kept.</p>
 
   <h2>Source and issues</h2>
-  <p><a href="https://github.com/pgm1207/WallForge">github.com/pgm1207/WallForge</a> ·
-  <a href="https://github.com/pgm1207/WallForge/releases">releases</a> ·
-  <a href="https://github.com/pgm1207/WallForge/issues">issues</a></p>
+  <p><a href="https://github.com/pablogonz12/WallForge">github.com/pablogonz12/WallForge</a> ·
+  <a href="https://github.com/pablogonz12/WallForge/releases">releases</a> ·
+  <a href="https://github.com/pablogonz12/WallForge/issues">issues</a></p>
 
   <footer>MIT licensed. Not affiliated with Wallpaper Engine or Valve. No Wallpaper Engine files are distributed
   here; you need your own copy of the game for scene wallpapers.</footer>

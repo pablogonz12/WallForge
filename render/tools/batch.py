@@ -4,7 +4,13 @@ usage: python3 -I batch.py [--bin PATH] [--out DIR] [--size WxH] [--time S] [--w
 Writes DIR/<id>.png, DIR/<id>.log and DIR/results.json, and prints a table.
 Classes: works (no warnings), partial (something was skipped), unsupported (3D scene), fails (crash or no image).
 "works" only means nothing was skipped: compare the PNGs with the previews (compare.py) to judge the picture."""
-import json, os, re, subprocess, sys, glob
+import json, os, subprocess, sys
+from pathlib import Path
+import importlib.util
+_spec = importlib.util.spec_from_file_location("wf_batch_capability", Path(__file__).with_name("capability.py"))
+_mod = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(_mod)
+classify = _mod.classify
 a = sys.argv[1:]
 def opt(n, d):
     if n in a:
@@ -26,6 +32,11 @@ for i in ids:
     png = os.path.join(OUT, i + '.png')
     if os.path.exists(png): os.remove(png)
     try:
+        probe = subprocess.run([BIN, '--check', d], capture_output=True, text=True, timeout=15)
+        report = json.loads(probe.stdout.strip().splitlines()[-1]) if probe.stdout.strip() else {}
+    except (OSError, ValueError, IndexError, subprocess.TimeoutExpired):
+        report = {}
+    try:
         p = subprocess.run([BIN, '--bg', d, '--silent', '--screenshot', png, '--screenshot-size', SIZE, '--screenshot-time', TIME],
                            capture_output=True, text=True, timeout=10)
         code, err = p.returncode, p.stderr
@@ -35,12 +46,10 @@ for i in ids:
     lines = [l for l in err.splitlines() if l.startswith('wallforge-render:')]
     skipped = [l for l in lines if 'skipped' in l or 'unavailable' in l or 'not found' in l]
     shader_err = [l for l in lines if 'shader' in l and ('fragment:' in l or 'vertex:' in l or 'link:' in l)]
-    if code == 3: cls = 'unsupported'
-    elif code != 0 or not os.path.exists(png): cls = 'fails'
-    elif skipped: cls = 'partial'
-    else: cls = 'works'
+    cls = classify(report, code, os.path.exists(png), skipped)
     res[i] = {'title': pj.get('title'), 'class': cls, 'code': code, 'skipped': skipped, 'shader_err': shader_err,
-              'one_liner': (lines[-1] if lines else err.strip()[-160:])[:200]}
+              'one_liner': (lines[-1] if lines else err.strip()[-160:])[:200],
+              'capability': report.get('capability'), 'fully_supported': report.get('fully_supported')}
 json.dump(res, open(os.path.join(OUT, 'results.json'), 'w'), indent=1)
 cnt = {}
 for r in res.values(): cnt[r['class']] = cnt.get(r['class'], 0) + 1
