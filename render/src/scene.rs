@@ -298,7 +298,32 @@ pub fn load_effect(vfs: &Vfs, file: &str) -> Option<EffectDef> {
     Some(EffectDef { passes, fbos })
 }
 
-/// Feature report for `--check`.
+/// Inventory the particle systems that the current sprite renderer can process.
+fn particle_gaps(vfs: &Vfs, file: &str) -> Vec<String> {
+    let Some(j) = vfs.read_json(file) else { return vec![format!("particle definition missing: {file}")]; };
+    let Some(mpath) = j.get("material").and_then(Value::as_str) else { return vec![format!("particle material missing: {file}")]; };
+    let Some(mat) = load_material(vfs, mpath) else { return vec![format!("particle material unavailable: {mpath}")]; };
+    let mut gaps = vec![];
+    for (key, names) in [
+        ("emitter", &["sphererandom", "boxrandom"][..]),
+        ("initializer", &["lifetimerandom", "sizerandom", "alpharandom", "velocityrandom", "rotationrandom", "angularvelocityrandom", "colorrandom", "turbulentvelocityrandom"][..]),
+        ("operator", &["movement", "angularmovement", "alphafade", "sizechange", "alphachange", "colorchange", "oscillatealpha", "oscillatesize", "oscillateposition", "turbulence"][..]),
+        ("renderer", &["sprite"][..]),
+    ] {
+        for o in j.get(key).and_then(Value::as_array).into_iter().flatten() {
+            let name = o.get("name").and_then(Value::as_str).unwrap_or("");
+            if !names.contains(&name) { gaps.push(format!("particle {file}: unsupported {key} '{name}'")); }
+        }
+    }
+    if mat.combos.get("REFRACT").and_then(Value::as_i64).unwrap_or(0) != 0 { gaps.push(format!("particle {file}: refraction unsupported")); }
+    if let Some(texture) = mat.textures.first().and_then(|t| t.as_ref()) {
+        let path = tex_file(texture);
+        if !vfs.exists(&path) { gaps.push(format!("particle texture missing: {path}")); }
+    }
+    gaps
+}
+
+/// Shared --check feature inventory. Renderability and full fidelity are separate claims.
 pub fn report(vfs: &Vfs, s: &Scene) -> Value {
     let (mut images, mut particles, mut sounds, mut lights) = (0, 0, 0, 0);
     let mut effects = BTreeSet::new();
@@ -306,13 +331,19 @@ pub fn report(vfs: &Vfs, s: &Scene) -> Value {
     let mut unsupported: Vec<String> = s.fatal.clone();
     let mut unsupported_layers: Vec<String> = vec![];
     let mut unsupported_effects = BTreeSet::new();
+    let mut gaps = vec![];
     for o in &s.objects {
         match &o.kind {
             Kind::Image { model } => {
                 images += 1;
-                match load_image(vfs, model) { Some(d) => if d.puppet { unsupported.push(format!("puppet animation in '{}'", o.name)); }, None => { missing.insert(model.clone()); } }
-            }
-            Kind::Particle { .. } => particles += 1,
+                match load_image(vfs, model) {
+                    Some(d) => {
+                        if d.puppet { unsupported.push(format!("puppet animation in '{}'", o.name)); }
+                    },
+                    None => { missing.insert(model.clone()); }
+                }
+            },
+            Kind::Particle { file, .. } => { particles += 1; gaps.extend(particle_gaps(vfs, file)); },
             Kind::Other(k) => unsupported_layers.push(format!("{} ({})", o.name, k)),
             Kind::Sound { .. } => sounds += 1,
             Kind::Light => lights += 1,
@@ -321,27 +352,85 @@ pub fn report(vfs: &Vfs, s: &Scene) -> Value {
         for e in &o.effects {
             effects.insert(e.file.clone());
             match load_effect(vfs, &e.file) {
-                None => { missing.insert(e.file.clone()); unsupported_effects.insert(e.file.clone()); }
+                None => { missing.insert(e.file.clone()); unsupported_effects.insert(e.file.clone()); },
                 Some(d) => for p in &d.passes {
+                    // Material-less passes are supported copies of the previous framebuffer.
+                    if p.material.is_empty() { continue; }
                     if let Some(m) = load_material(vfs, &p.material) {
-                        for ext in ["vert", "frag"] { let f = format!("shaders/{}.{ext}", m.shader); if !vfs.exists(&f) { missing.insert(f); } }
-                    } else { missing.insert(p.material.clone()); }
+                        for ext in ["vert", "frag"] {
+                            let f = format!("shaders/{}.{ext}", m.shader);
+                            if !vfs.exists(&f) { missing.insert(f); }
+                        }
+                    } else { missing.insert(p.material.clone()); unsupported_effects.insert(e.file.clone()); }
                 }
             }
         }
     }
+    if sounds > 0 { gaps.push(format!("{sounds} sound object(s) are not played")); }
+    if lights > 0 { gaps.push(format!("{lights} light object(s) are not rendered")); }
+    for layer in &unsupported_layers { gaps.push(format!("unsupported layer: {layer}")); }
+    for m in &missing { gaps.push(format!("missing resource: {m}")); }
+    gaps.extend(s.warnings.iter().cloned());
     let ok = unsupported.is_empty();
+    let full = ok && gaps.is_empty();
+    let status = if !ok { "unsupported" } else if full { "works" } else { "partial" };
     json!({"ok": true, "type": "scene", "width": s.width, "height": s.height, "layers": s.objects.len(), "images": images,
         "effects": effects, "particles": particles, "sounds": sounds, "lights": lights,
         "missing_files": missing, "unsupported": unsupported, "unsupported_layers": unsupported_layers, "unsupported_effects": unsupported_effects, "warnings": s.warnings,
-        "supported": ok, "fully_supported": ok && particles == 0 && missing.is_empty() && s.warnings.is_empty(),
-        "stage2_pending": {"particles": particles, "sounds": sounds}})
+        "supported": ok, "fully_supported": full, "capability": {"status": status, "reasons": gaps},
+        "stage2_pending": {"particles": particles, "sounds": sounds, "lights": lights}})
 }
 use serde_json::json;
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn sound_and_unsupported_layer_are_partial() {
+        let j = json!({"general":{"orthogonalprojection":{"width":64,"height":64}},
+            "objects":[{"name":"sound","sound":["sounds/a.mp3"]}, {"name":"light","light":{}},
+                       {"name":"unsupported","model":"odd.kind"}]});
+        let sc = parse(&j, &Props::default()).unwrap();
+        let vfs = crate::pkg::Vfs { pkg: None, dir: std::path::PathBuf::new(), assets: None };
+        let r = report(&vfs, &sc);
+        assert_eq!(r["supported"], true);
+        assert_eq!(r["fully_supported"], false);
+        assert_eq!(r["capability"]["status"], "partial");
+        assert_eq!(r["sounds"], 1);
+        assert_eq!(r["lights"], 1);
+        assert_eq!(r["capability"]["reasons"].as_array().unwrap().len(), 3);
+    }
+
+    #[test]
+    fn copy_pass_is_complete_without_a_material_or_shader() {
+        let files = [("effects/copy.json", br#"{"passes":[{}]}"#.to_vec())];
+        let pkg = crate::pkg::Pkg::parse(crate::pkg::build(&files)).unwrap();
+        let vfs = crate::pkg::Vfs { pkg: Some(pkg), dir: std::path::PathBuf::new(), assets: None };
+        let sc = parse(&json!({"general":{"orthogonalprojection":{"width":64,"height":64}},
+            "objects":[{"name":"group","effects":[{"file":"effects/copy.json"}]}]}), &Props::default()).unwrap();
+        let r = report(&vfs, &sc);
+        assert_eq!(r["missing_files"].as_array().unwrap().len(), 0);
+        assert_eq!(r["fully_supported"], true);
+        assert_eq!(r["capability"]["status"], "works");
+    }
+
+    #[test]
+    fn known_particle_operators_are_not_blanket_unsupported() {
+        let files = [
+            ("particles/p.json", br#"{"material":"materials/p.json","emitter":[{"name":"boxrandom"}],"renderer":[{"name":"sprite"}],"operator":[{"name":"movement"}]}"#.to_vec()),
+            ("materials/p.json", br#"{"passes":[{"shader":"solid"}]}"#.to_vec()),
+        ];
+        let pkg = crate::pkg::Pkg::parse(crate::pkg::build(&files)).unwrap();
+        let vfs = crate::pkg::Vfs { pkg: Some(pkg), dir: std::path::PathBuf::new(), assets: None };
+        let mut sc = parse(&json!({"general":{"orthogonalprojection":{"width":64,"height":64}},
+            "objects":[{"name":"particle","particle":"particles/p.json"}]}), &Props::default()).unwrap();
+        let r = report(&vfs, &sc);
+        assert_eq!(r["fully_supported"], true);
+        if let Kind::Particle { file, .. } = &mut sc.objects[0].kind { *file = "particles/missing.json".into(); }
+        let r = report(&vfs, &sc);
+        assert_eq!(r["capability"]["status"], "partial");
+    }
+
     #[test]
     fn props_and_bindings() {
         let project = json!({"general": {"properties": {"show": {"type": "bool", "value": false}, "tint": {"type": "color", "value": "1 0 0"}, "mode": {"value": "2"}}}});

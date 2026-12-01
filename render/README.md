@@ -65,14 +65,17 @@ mouse interaction, particle trails/ropes/control points. 3D scenes (perspective 
 exit with code 3. The user-facing list is in [`docs/compatibility.md`](../docs/compatibility.md).
 
 `--check` prints a JSON report (`supported`, `unsupported`, `unsupported_layers`, `unsupported_effects`,
-`missing_files`, particle and sound counts); exit code 3 when unsupported.
+`missing_files`, particle and sound counts). It also includes `capability.status` (`works`, `partial`, `unsupported`) and `capability.reasons`.
+`fully_supported` is false for known omissions including silent sound objects and unsupported particle operators.
+The supported subset of particle operators is inventoried, but this is not a pixel-fidelity guarantee.
+Exit code 3 continues to mean an unrenderable scene; a renderable scene with omissions exits 0.
 `--make-test-scene DIR` writes a synthetic scene used by the tests.
 
 Debugging (environment): `WF_MAXFX=n` applies only the first n effects of each layer, `WF_ONLYFX=i` only effect i,
 `WF_PASSN=n` only the first n passes of an effect, `WF_DUMP_ALL=dir` writes every translated shader to a folder.
 
 ## Tools
-- `tools/batch.py` renders every installed scene headless and classifies it (works / partial / unsupported / fails).
+- `tools/batch.py` uses the same structured `--check` report to classify each generated screenshot (works / partial / unsupported / fails); runtime skipped effects also downgrade works to partial.
 - `tools/compare.py` builds contact sheets: render before, render after and the wallpaper's own preview.
 See [`CONTRIBUTING.md`](../CONTRIBUTING.md) for the workflow.
 
