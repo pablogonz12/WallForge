@@ -92,6 +92,11 @@ class PlanTests(unittest.TestCase):
         result = rotation.plan([item(1), item(2)], {"DP": "2"}, ["DP"], previous={"DP": "2"}, shuffle=False)
         self.assertEqual(result["DP"].id, "1")
 
+    def test_full_pool_can_swap_two_current_displays(self):
+        selected = rotation.plan([item(1), item(2)], {"DP": "1", "HDMI": "2"},
+                                 ["DP", "HDMI"], per_output=True, shuffle=False)
+        self.assertEqual({name: choice.id for name, choice in selected.items()}, {"DP": "2", "HDMI": "1"})
+
     def test_empty_or_single_item_pool_is_safe(self):
         self.assertEqual(rotation.plan([], {"DP": "1"}, ["DP"]), {})
         result = rotation.plan([item(1)], {"DP": "1", "HDMI": "1"}, ["DP", "HDMI"])

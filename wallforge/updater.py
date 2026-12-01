@@ -80,12 +80,16 @@ def update() -> str:
     install_kind = kind()
     if install_kind not in {"git", "managed"}:
         raise RuntimeError("Not an updatable source installation: use the installer or your package manager")
+    # Authorize ancestry against exactly the installation snapshot that the
+    # atomic installer later checks. The branch/HEAD is part of that snapshot.
+    expected = deploy.installation_state(ROOT)
     current = current_commit()
     if not current:
         raise RuntimeError("Local changes or unknown revision; use the explicit installer, which retains a complete backup")
-    if install_kind == "git" and _git("branch", "--show-current") != "main":
+    if install_kind == "git" and expected.get("git_branch") != "main":
         raise RuntimeError("Development branch: automatic replacement is disabled; use the explicit installer")
-    expected = deploy.installation_state(ROOT)
+    if deploy.installation_state(ROOT) != expected:
+        raise RuntimeError("Installation changed during update eligibility checks")
     record = deploy.metadata(ROOT)
     mode = "web-only" if record and record["renderer"].get("mode") == "web-only" else "build"
     with tempfile.TemporaryDirectory(prefix="wallforge-update-") as tmp:
@@ -100,6 +104,7 @@ def update() -> str:
             _git("merge-base", "--is-ancestor", current, latest, cwd=source)
         except RuntimeError as error:
             raise RuntimeError("Installed history is not an ancestor of upstream main; local work was not replaced") from error
+        # install() rechecks the entire snapshot under its exclusive install lock.
         result = deploy.install(source, ROOT, mode=mode, expected=expected)
     return f"{latest[:12]}; restart required; backup: {result['backup']}"
 

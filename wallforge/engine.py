@@ -493,19 +493,60 @@ def promote(cfg, item: library.Item, output: str, overrides: dict | None = None)
         os.kill(pid, signal.SIGUSR1)
         if not _wait_ready(output, ready, lambda: _pid_alive(pid)):
             raise RuntimeError(f"{output}: preloaded renderer did not present a frame; kept the previous wallpaper")
-        _point_ready(output, ready)
+        _commit_native(output, pid,
+                       args[args.index("--layer") + 1] if "--layer" in args else "bottom",
+                       ready, consume_spare=True)
     except BaseException:
-        stop_spare(output)
+        # The spare may have lost its metadata before the failed commit.
+        # Always terminate it explicitly; never retire an old visible PID.
+        if _spare_file(output).exists():
+            stop_spare(output)
+        else:
+            try:
+                os.kill(pid, signal.SIGTERM)
+            except ProcessLookupError:
+                pass
+            _drop_ready(output, ready)
         raise
-    _pidfile(output).write_text(str(pid))
-    _marker(output).write_text("native")
-    _layer_file(output).write_text(args[args.index("--layer") + 1] if "--layer" in args else "bottom")
-    clear_stopped(output)
-    _spare_file(output).unlink(missing_ok=True)
     for old in pids:
         try: os.kill(old, signal.SIGTERM)
         except ProcessLookupError: pass
     return True
+
+
+def _commit_native(output: str, pid: int, layer: str, ready: Path, *, consume_spare=False) -> None:
+    """Write ownership before publishing the new ready link.
+
+    Any error prior to that final publication restores the old pid, marker,
+    layer, stopped flag and spare record. The caller then kills the candidate
+    while leaving the old renderer visible. No old renderer is killed here.
+    """
+    files = [_pidfile(output), _marker(output), _layer_file(output), _stopped_file(output)]
+    if consume_spare:
+        files.append(_spare_file(output))
+    original = {path: path.read_bytes() if path.exists() else None for path in files}
+    try:
+        _pidfile(output).write_text(str(pid))
+        _marker(output).write_text("native")
+        _layer_file(output).write_text(layer)
+        clear_stopped(output)
+        if consume_spare:
+            _spare_file(output).unlink(missing_ok=True)
+        # Must be LAST: _point_ready atomically publishes the new visible owner.
+        _point_ready(output, ready)
+    except BaseException as error:
+        failed = []
+        for path, data in original.items():
+            try:
+                if data is None:
+                    path.unlink(missing_ok=True)
+                else:
+                    path.write_bytes(data)
+            except OSError as rollback_error:
+                failed.append(f"{path.name}: {rollback_error}")
+        if failed:
+            raise RuntimeError("Renderer ownership restoration failed: " + "; ".join(failed)) from error
+        raise
 
 
 def _stopped_file(output: str): return STATE / f"{output}.stopped"
@@ -659,8 +700,12 @@ def _start(cfg, item: library.Item, output: str, overrides: dict | None = None, 
             launch_ready.unlink(missing_ok=True)
             raise
     if native:
-        try:  # before the old renderer is retired, so a failure here leaves it showing
-            _point_ready(output, launch_ready)
+        try:
+            # All ownership writes must succeed before the previous renderer
+            # is retired or the canonical readiness link changes.
+            _commit_native(output, p.pid,
+                           args[args.index("--layer") + 1] if "--layer" in args else "bottom",
+                           launch_ready)
         except BaseException:
             if p.poll() is None:
                 p.kill()
@@ -669,14 +714,14 @@ def _start(cfg, item: library.Item, output: str, overrides: dict | None = None, 
             raise
     else:
         ready.unlink(missing_ok=True)
+        clear_stopped(output)
+        _marker(output).write_text("legacy")
+        _pidfile(output).write_text(str(p.pid))
+        _layer_file(output).write_text("bottom")
     if prev and native:
         for q in prev:
             try: os.kill(q, signal.SIGTERM)
             except ProcessLookupError: pass
-    clear_stopped(output)
-    _marker(output).write_text("native" if native else "legacy")
-    _pidfile(output).write_text(str(p.pid))
-    _layer_file(output).write_text("background" if native and "--layer" in args and args[args.index("--layer") + 1] == "background" else "bottom")
     return p.pid
 
 

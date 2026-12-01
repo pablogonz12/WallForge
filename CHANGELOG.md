@@ -17,8 +17,10 @@
 - Wake the event loop when captured audio spectra change. This repairs audio-reactive visual updates; it does not
   add scene sound playback or enable the separate scene-sound draft.
 - Pause embedded-video decoder workers with presentation and freeze their media clock while paused or hidden.
-- Retain every fresh-clone update backup, including ignored and untracked data. Full staged app/renderer update
-  activation is still outstanding; backup preservation does not make the existing updater transactional.
+- Retain every fresh-clone update backup, including ignored and untracked data. Source installations
+  now build and validate the application and renderer together before atomically exchanging the on-disk
+  installation, with an interruption journal and rollback. Running processes and desktop integration are
+  separate from this on-disk transaction and are not automatically restarted.
 - Bind manual Arch package builds to the requested release tag and use `pacman -Syu` in installation instructions.
 - Normalize repository links to the canonical owner without changing the extension ID or installed application IDs.
 

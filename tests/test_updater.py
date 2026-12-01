@@ -72,6 +72,14 @@ class UpdaterTests(unittest.TestCase):
             updater.update()
         self.assertIn("USER_CHANGE", (self.prefix / "wallforge/config.py").read_text())
 
+    def test_update_rejects_snapshot_changing_during_eligibility_check(self):
+        baseline = deploy.installation_state(self.prefix)
+        changed = {**baseline, "git_branch": "topic"}
+        with mock.patch.object(deploy, "installation_state", side_effect=[baseline, changed]), \
+                self.assertRaisesRegex(RuntimeError, "changed during update eligibility"):
+            updater.update()
+        self.assertEqual(updater.current_commit(), self.old)
+
     def test_unknown_revision_is_not_reported_as_up_to_date(self):
         with mock.patch.object(updater, "current_commit", return_value=None):
             self.assertIsNone(updater.check()["available"])

@@ -100,6 +100,11 @@ def _autostart(raw: dict) -> list[tuple[str, str, str]]:
 def _renderer() -> tuple[str, str]:
     rend = paths.find_render()
     if not rend:
+        from . import deploy
+        root = Path(__file__).resolve().parents[1]
+        record = deploy.metadata(root)
+        if record and record.get("prefix") == str(root) and record["renderer"].get("mode") == "web-only":
+            return OK, "intentionally disabled (managed web-only installation)"
         return BAD, "not built: run ./install.sh, or cargo build --release in render/"
     return OK, str(rend)
 
@@ -182,12 +187,12 @@ def _installation(root=None) -> tuple[str, str]:
     revision = source.get("commit") or "unknown/local snapshot"
     detail = f"app {revision}; renderer {renderer.get('source_commit') or renderer.get('mode', 'unknown')}"
     try:
-        if deploy.payload(root) != record["files"]:
-            return WARN, detail + "; installed source has local modifications"
         if renderer.get("mode") != "web-only":
             binary = root / deploy.RENDERER
             if not binary.is_file() or deploy.digest(binary) != renderer.get("binary_sha256"):
                 return BAD, detail + "; renderer missing or modified: reinstall a validated candidate"
+        if deploy.payload(root) != record["files"]:
+            return WARN, detail + "; installed source has local modifications"
         if not source.get("commit"):
             return WARN, detail + "; source and binary hashes recorded, exact Git revision unknown"
         return OK, detail

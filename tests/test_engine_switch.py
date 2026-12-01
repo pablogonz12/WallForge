@@ -117,6 +117,51 @@ class SwitchTests(unittest.TestCase):
         self.assertEqual((self.state / "DP.ready").resolve(), ready)
         engine.subprocess.Popen.assert_not_called()
 
+    def test_spare_bookkeeping_failure_restores_old_renderer_ownership(self):
+        ready = self.make_spare()
+        old_pid = engine._pidfile("DP").read_bytes()
+        old_marker = engine._marker("DP").read_bytes()
+        old_layer = engine._layer_file("DP").read_bytes()
+        original = Path.write_text
+
+        def fail_layer(path, content, *args, **kwargs):
+            if path == engine._layer_file("DP") and content == "bottom":
+                raise OSError("disk write failed")
+            return original(path, content, *args, **kwargs)
+
+        def ack(_):
+            ready.touch()
+
+        with mock.patch.object(engine, "_pid_alive", return_value=True), \
+                mock.patch.object(engine.time, "sleep", side_effect=ack), \
+                mock.patch.object(Path, "write_text", fail_layer):
+            # Render settings default to /renderer (bottom), while existing
+            # ownership says background, so the injected write is specific.
+            with self.assertRaisesRegex(OSError, "disk write failed"):
+                self.start()
+        self.assertEqual(engine._pidfile("DP").read_bytes(), old_pid)
+        self.assertEqual(engine._marker("DP").read_bytes(), old_marker)
+        self.assertEqual(engine._layer_file("DP").read_bytes(), old_layer)
+        self.assertTrue((self.state / "DP.ready").exists())
+        self.assertNotIn(mock.call(self.old, signal.SIGTERM), engine.os.kill.call_args_list)
+        self.assertIn(mock.call(123456, signal.SIGTERM), engine.os.kill.call_args_list)
+
+    def test_cold_switch_bookkeeping_failure_keeps_old_renderer(self):
+        def ack(_):
+            args = engine.subprocess.Popen.call_args.args[0]
+            Path(args[args.index("--ready-file") + 1]).touch()
+        original = Path.write_text
+        def fail_layer(path, content, *args, **kwargs):
+            if path == engine._layer_file("DP") and content == "bottom":
+                raise OSError("disk write failed")
+            return original(path, content, *args, **kwargs)
+        with mock.patch.object(engine.time, "sleep", side_effect=ack), \
+                mock.patch.object(Path, "write_text", fail_layer), \
+                self.assertRaisesRegex(OSError, "disk write failed"):
+            self.start()
+        self.proc.kill.assert_called_once()
+        self.assert_old_state()
+
     def test_spare_timeout_does_not_retire_old_renderer(self):
         self.make_spare()
         with mock.patch.object(engine, "_pid_alive", return_value=True), \

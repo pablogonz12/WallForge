@@ -47,7 +47,10 @@ def digest(path: Path) -> str:
 def payload(root: Path) -> dict:
     """Hash the distributable source, not build caches or machine-specific metadata."""
     result = {}
-    for folder, dirs, files in os.walk(root, followlinks=False):
+    def fail_on_walk_error(error: OSError) -> None:
+        raise error
+
+    for folder, dirs, files in os.walk(root, followlinks=False, onerror=fail_on_walk_error):
         base = Path(folder)
         dirs[:] = sorted(d for d in dirs if _included((base / d).relative_to(root).as_posix()))
         for name in [*dirs, *sorted(files)]:
@@ -77,10 +80,17 @@ def has_manifest(root: Path) -> bool:
 
 def metadata(root: Path) -> dict | None:
     try:
-        path = root / MANIFEST
-        if path.is_symlink() or path.stat().st_size > 4 * 1024 * 1024:
-            return None
-        value = json.loads(path.read_text())
+        # A FIFO or device in place of a manifest must never block app startup.
+        # O_NOFOLLOW protects the final component; fstat validates the opened fd.
+        fd = os.open(root / MANIFEST, os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(fd, "rb") as stream:
+            info = os.fstat(stream.fileno())
+            if not stat.S_ISREG(info.st_mode) or info.st_size > 4 * 1024 * 1024:
+                return None
+            data = stream.read(4 * 1024 * 1024 + 1)
+            if len(data) > 4 * 1024 * 1024:
+                return None
+        value = json.loads(data)
         if (isinstance(value, dict) and value.get("schema") == 1 and isinstance(value.get("source"), dict)
                 and isinstance(value.get("renderer"), dict) and isinstance(value.get("files"), dict)):
             return value
@@ -117,6 +127,11 @@ def _source_identity(source: Path, stage: Path, files: dict) -> dict:
         # Do not mistake an ancestor repository for this source's repository.
         top = _run(["git", "-C", source, "rev-parse", "--show-toplevel"]).strip()
         if Path(top).resolve() != source:
+            # The managed installed copy may be nested in an unrelated parent
+            # repository. Preserve its attested revision rather than guessing.
+            old = metadata(source)
+            if old and old.get("files") == files:
+                identity.update(old["source"])
             return identity
         head = _run(["git", "-C", source, "rev-parse", "HEAD"]).strip()
         listing = _run(["git", "-C", source, "ls-tree", "-rz", "--full-tree", head])
@@ -369,12 +384,22 @@ def installation_lock(prefix: Path):
 
 
 def installation_state(prefix: Path) -> dict:
-    """Optimistic guard against another updater or edits made during a build."""
+    """Guard both source bytes and Git branch/HEAD across a long candidate build."""
     manifest = prefix / MANIFEST
     binary = prefix / RENDERER
+    git_revision = git_branch = None
+    if (prefix / ".git").exists():
+        try:
+            git_revision = _run(["git", "-C", prefix, "rev-parse", "HEAD"]).strip()
+            git_branch = _run(["git", "-C", prefix, "branch", "--show-current"]).strip()
+        except (OSError, RuntimeError):
+            # A broken/unreadable checkout must never look interchangeable with
+            # a successfully snapshotted checkout.
+            git_revision = git_branch = "<git-unavailable>"
     return {"identity": _identity(prefix), "files": payload(prefix),
             "manifest": digest(manifest) if manifest.is_file() else None,
-            "binary": digest(binary) if binary.is_file() else None}
+            "binary": digest(binary) if binary.is_file() else None,
+            "git_revision": git_revision, "git_branch": git_branch}
 
 
 def install(source: Path, prefix: Path, *, mode="build", expected: dict | None = None) -> dict:

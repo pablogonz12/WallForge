@@ -61,12 +61,13 @@ def plan(pool, current: dict[str, str], outputs, *, previous=None, per_output=Tr
     result, used = {}, set()
     for output in outputs:
         cur = current.get(output)
-        avoid = (showing - {cur}) | used
-        candidates = [item for item in pool if item.id not in avoid] or [item for item in pool if item.id != cur] or pool
-        eligible = [item for item in candidates if item.id != cur] or candidates
+        eligible = ([item for item in pool if item.id not in showing and item.id not in used]
+                    or [item for item in pool if item.id != cur and item.id not in used]
+                    or [item for item in pool if item.id != cur]
+                    or pool)
         item = next((item for item in eligible if item.id == previous.get(output)), None)
         if item is None:
-            item = next_item(candidates, {cur}, shuffle=shuffle, rng=rng)
+            item = next_item(eligible, {cur}, shuffle=shuffle, rng=rng)
         if item is not None:
             result[output] = item
             used.add(item.id)

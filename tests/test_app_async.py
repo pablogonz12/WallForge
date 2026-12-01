@@ -78,6 +78,23 @@ class PropertyDebounceTests(unittest.TestCase):
         self.window.cfg.save.assert_called_once()
 
 
+class AsyncStopTests(unittest.TestCase):
+    def test_stop_marks_intent_and_runs_renderer_teardown_off_the_ui_thread(self):
+        window, ns = methods("stop_output")
+        window._forget = mock.Mock()
+        started = []
+        stopped = mock.Mock()
+        ns["engine"] = SimpleNamespace(mark_stopped=mock.Mock(), stop=stopped)
+        ns["threading"] = SimpleNamespace(Thread=lambda **kw: SimpleNamespace(start=lambda: started.append(kw["target"])))
+        window.stop_output("DP-1")
+        window._forget.assert_called_once_with("DP-1")
+        stopped.assert_not_called()
+        ns["engine"].mark_stopped.assert_called_once_with("DP-1")
+        started.pop()()
+        stopped.assert_called_once_with("DP-1")
+        self.assertEqual(ns["engine"].mark_stopped.call_count, 2)
+
+
 class DiscoverGenerationTests(unittest.TestCase):
     def test_stale_success_or_error_cannot_modify_new_search(self):
         window, _ = methods("_deliver_web")
@@ -140,6 +157,28 @@ class LibraryScanTests(unittest.TestCase):
         ns["Adw"] = SimpleNamespace(Toast=lambda **kw: kw)
         self.assertFalse(window._library_loaded(1, [], [], False, "unreadable"))
         self.assertEqual(window.items, ["existing"])
+        window.toasts.add_toast.assert_called_once()
+
+
+class LibraryWatchReentrancyTests(unittest.TestCase):
+    def test_periodic_watch_never_supersedes_a_pending_scan(self):
+        window, ns = methods("_watch")
+        window._library_scan_pending = True
+        ns["paths"] = SimpleNamespace(workshop_dirs=mock.Mock(side_effect=AssertionError("scanned while busy")))
+        window.reload_library = mock.Mock()
+        self.assertTrue(window._watch())
+        window.reload_library.assert_not_called()
+
+    def test_success_and_failure_clear_the_current_pending_scan(self):
+        window, ns = methods("_library_loaded")
+        window._library_generation = 2
+        window._library_scan_pending = True
+        window.toasts = SimpleNamespace(add_toast=mock.Mock())
+        ns["Adw"] = SimpleNamespace(Toast=lambda **kw: kw)
+        self.assertFalse(window._library_loaded(1, [], [], False, "stale"))
+        self.assertTrue(window._library_scan_pending)
+        self.assertFalse(window._library_loaded(2, [], [], False, "scan failed"))
+        self.assertFalse(window._library_scan_pending)
         window.toasts.add_toast.assert_called_once()
 
 

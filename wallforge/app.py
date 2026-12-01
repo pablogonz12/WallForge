@@ -131,6 +131,7 @@ class Window(Adw.ApplicationWindow):
         self.web_page = 1
         self._web_generation = 0
         self._library_generation = 0
+        self._library_scan_pending = False
         self._preload_generation = 0
         self._next_plan: dict[str, str] = {}
         self._mons: list[dict] = []
@@ -280,7 +281,9 @@ class Window(Adw.ApplicationWindow):
         self.lib_stack.set_visible_child_name("grid" if visible else "empty")
 
     def reload_library(self, toast=False):
+        # Explicit refreshes may supersede old scans; the periodic watcher must not.
         self._library_generation += 1
+        self._library_scan_pending = True
         request = self._library_generation
         mode = self.sort_dd.get_selected()
         favorites = set(self.cfg.data["favorites"])
@@ -305,6 +308,7 @@ class Window(Adw.ApplicationWindow):
     def _library_loaded(self, request, items, mons, toast, error):
         if request != self._library_generation:
             return False
+        self._library_scan_pending = False
         if error:
             self.toasts.add_toast(Adw.Toast(title=f"Library scan failed: {error[:80]}"))
             return False
@@ -923,11 +927,19 @@ class Window(Adw.ApplicationWindow):
 
     def stop_output(self, output: str):
         self._forget(output)
-        try:
-            engine.mark_stopped(output)  # the session daemon must not resurrect it
-            engine.stop(output)
-        except Exception:
-            pass
+        engine.mark_stopped(output)  # mark intent now, even while a launch holds the output lock
+
+        def work():
+            try:
+                engine.stop(output)
+            except Exception as e:
+                print(f"wallforge: could not stop {output}: {e}", file=sys.stderr)
+            finally:
+                # A pending launch might have cleared the mark before stop acquired
+                # the output lock. Restate intent after the serialized stop finishes.
+                engine.mark_stopped(output)
+
+        threading.Thread(target=work, name=f"wallforge-stop-{output}", daemon=True).start()
 
     def _watchdog(self):
         """Restart wallpapers whose player died, unless battery saving says otherwise."""
@@ -937,10 +949,9 @@ class Window(Adw.ApplicationWindow):
             if not self._battery_paused:
                 self._battery_paused = True
                 for o in list(self._applied_ids):
-                    try:
-                        engine.stop(o)
-                    except Exception:
-                        pass
+                    # The renderer may be loading under its output lock for 15 s.
+                    # Never wait for that lock or process teardown in the GTK loop.
+                    threading.Thread(target=engine.stop, args=(o,), daemon=True).start()
             return
         self._battery_paused = False
         if not self._applied_ids:
@@ -1341,6 +1352,8 @@ class Window(Adw.ApplicationWindow):
 
     def _watch(self):
         """New Workshop folders (from Discover or Steam itself) appear in the library automatically."""
+        if getattr(self, "_library_scan_pending", False):
+            return True  # do not invalidate a long scan every four seconds
         try:
             now = {d.name for root in paths.workshop_dirs() for d in root.iterdir() if (d / "project.json").is_file()}
         except Exception:
@@ -1526,7 +1539,8 @@ class Window(Adw.ApplicationWindow):
                               subtitle="Keeps the next wallpaper loaded behind the current one so switching is instant. "
                                        "Costs its memory (GPU) until it is used; not available in background layer mode.")
         r_pre.connect("notify::active", lambda rr, _p: (e.update(preload_next=rr.get_active()), self.cfg.save(),
-                                                        None if rr.get_active() else engine.stop_spare_all()))
+                                                        None if rr.get_active() else threading.Thread(
+                                                            target=engine.stop_spare_all, daemon=True).start()))
         g2.add(r_pre)
         switch("Reduce frame rate and resolution on battery", "reduce_on_battery")
         switch("Pause wallpapers on battery", "pause_on_battery")

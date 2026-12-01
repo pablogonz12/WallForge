@@ -315,7 +315,13 @@ fn particle_gaps(vfs: &Vfs, file: &str) -> Vec<String> {
             if !names.contains(&name) { gaps.push(format!("particle {file}: unsupported {key} '{name}'")); }
         }
     }
-    if mat.combos.get("REFRACT").and_then(Value::as_i64).unwrap_or(0) != 0 { gaps.push(format!("particle {file}: refraction unsupported")); }
+    // Match particles::fv: numeric strings and {"value": ...} wrappers are common.
+    let refract = mat.combos.get("REFRACT")
+        .map(|v| v.get("value").unwrap_or(v))
+        .and_then(floats)
+        .and_then(|v| v.first().copied())
+        .unwrap_or(0.0);
+    if refract != 0.0 { gaps.push(format!("particle {file}: refraction unsupported (system skipped)")); }
     if let Some(texture) = mat.textures.first().and_then(|t| t.as_ref()) {
         let path = tex_file(texture);
         if !vfs.exists(&path) { gaps.push(format!("particle texture missing: {path}")); }
@@ -429,6 +435,24 @@ mod tests {
         if let Kind::Particle { file, .. } = &mut sc.objects[0].kind { *file = "particles/missing.json".into(); }
         let r = report(&vfs, &sc);
         assert_eq!(r["capability"]["status"], "partial");
+    }
+
+    #[test]
+    fn string_and_wrapped_refraction_marks_particle_partial() {
+        for value in [json!("1"), json!({"value":"1"}), json!(1)] {
+            let mat = json!({"passes":[{"shader":"solid","combos":{"REFRACT":value}}]});
+            let files = [
+                ("particles/p.json", br#"{"material":"materials/p.json","emitter":[{"name":"boxrandom"}],"renderer":[{"name":"sprite"}]}"#.to_vec()),
+                ("materials/p.json", serde_json::to_vec(&mat).unwrap()),
+            ];
+            let vfs = crate::pkg::Vfs { pkg: Some(crate::pkg::Pkg::parse(crate::pkg::build(&files)).unwrap()),
+                                       dir: std::path::PathBuf::new(), assets: None };
+            let scene = parse(&json!({"general":{"orthogonalprojection":{"width":64,"height":64}},
+                "objects":[{"id":1,"particle":"particles/p.json"}]}), &Props::default()).unwrap();
+            let result = report(&vfs, &scene);
+            assert_eq!(result["capability"]["status"], "partial", "{result}");
+            assert_eq!(result["fully_supported"], false);
+        }
     }
 
     #[test]

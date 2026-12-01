@@ -8,6 +8,7 @@
 # ./install.sh --recover       recover an interrupted activation
 # Running processes are deliberately left alone; restart them after activation.
 set -euo pipefail
-command -v python3 >/dev/null || { echo 'install.sh: Python 3.11 or newer is required.' >&2; exit 1; }
+command -v python3 >/dev/null && python3 -c 'import sys; sys.exit(sys.version_info < (3, 11))' >/dev/null 2>&1 \
+  || { echo 'install.sh: Python 3.11 or newer is required.' >&2; exit 1; }
 here="$(cd "$(dirname "$(readlink -f "$0")")" && pwd)"
 exec python3 -I -B "$here/wallforge/deploy.py" --source "$here" "$@"

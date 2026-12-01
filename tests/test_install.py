@@ -95,6 +95,42 @@ class InstallTests(unittest.TestCase):
             self.install()
         self.assertEqual(self.snapshot(), before)
 
+    def test_unreadable_source_subtree_fails_before_activation(self):
+        self.baseline()
+        old = self.snapshot()
+
+        def unreadable(_root, **kwargs):
+            kwargs["onerror"](PermissionError("source tree unreadable"))
+            raise AssertionError("walk returned after permission failure")
+
+        with mock.patch.object(deploy.os, "walk", side_effect=unreadable):
+            with self.assertRaisesRegex(PermissionError, "source tree unreadable"):
+                self.install(mode="web-only")
+        self.assertEqual(self.snapshot(), old)
+
+    @unittest.skipUnless(hasattr(os, "mkfifo"), "FIFO requires Unix")
+    def test_fifo_manifest_is_rejected_without_blocking(self):
+        self.install(mode="web-only")
+        manifest = self.prefix / deploy.MANIFEST
+        manifest.unlink()
+        os.mkfifo(manifest)
+        self.assertIsNone(deploy.metadata(self.prefix))
+        with self.assertRaisesRegex(RuntimeError, "manifest is unreadable"):
+            deploy.validate(self.prefix)
+
+    def test_installer_rejects_python_310_before_mutating_install(self):
+        shim = self.root / "shim"
+        shim.mkdir()
+        python = shim / "python3"
+        python.write_text("#!/bin/sh\nexit 1\n")
+        python.chmod(0o755)
+        result = subprocess.run(["bash", str(self.source / "install.sh"), "--prefix", str(self.prefix)],
+                                env={**self.env, "PATH": str(shim) + os.pathsep + self.env["PATH"]},
+                                capture_output=True, text=True, timeout=10)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("Python 3.11 or newer", result.stderr)
+        self.assertFalse(self.prefix.exists())
+
     def test_no_cargo_is_an_error_not_a_mixed_install(self):
         before = self.baseline()
         with mock.patch.object(deploy.shutil, "which", return_value=None), self.assertRaisesRegex(RuntimeError, "cargo is required"):
@@ -316,6 +352,7 @@ deploy.install(source,prefix)
         self.baseline()
         results, errors = set(), []
         done = threading.Event()
+        old_seen, new_seen = threading.Event(), threading.Event()
         def reader():
             while not done.is_set():
                 try:
@@ -324,7 +361,12 @@ deploy.install(source,prefix)
                         source = os.open("wallforge/release.txt", os.O_RDONLY, dir_fd=fd)
                         binary = os.open(deploy.RENDERER, os.O_RDONLY, dir_fd=fd)
                         with os.fdopen(source) as a, os.fdopen(binary) as b:
-                            results.add((a.read().strip(), b.read().split("Native fixture version: ")[1][0]))
+                            pair = (a.read().strip(), b.read().split("Native fixture version: ")[1][0])
+                            results.add(pair)
+                            if pair == ("v1", "1"):
+                                old_seen.set()
+                            if pair == ("v2", "2"):
+                                new_seen.set()
                     finally:
                         os.close(fd)
                 except Exception as error:
@@ -333,9 +375,10 @@ deploy.install(source,prefix)
         worker = threading.Thread(target=reader)
         worker.start()
         try:
+            self.assertTrue(old_seen.wait(5), "reader did not see the old generation")
             with mock.patch.dict(os.environ, {"FAKE_RENDER_VERSION": "2"}):
                 self.install()
-            time.sleep(0.025)
+            self.assertTrue(new_seen.wait(5), "reader did not see the new generation")
         finally:
             done.set()
             worker.join(timeout=5)
@@ -354,6 +397,14 @@ deploy.install(source,prefix)
             code = deploy.main(["--source", str(self.source), "--prefix", str(self.prefix)])
         self.assertEqual(code, 3)
         deploy.validate(self.prefix)
+
+    def test_managed_renderer_ignores_invalid_external_override(self):
+        from wallforge import paths
+        self.install()
+        with mock.patch.object(paths, "__file__", str(self.prefix / "wallforge/paths.py")), \
+                mock.patch.object(paths.shutil, "which", return_value="/usr/bin/foreign-renderer") as which:
+            self.assertEqual(paths.find_render("/nonexistent/override"), self.prefix / deploy.RENDERER)
+        which.assert_not_called()
 
     def test_managed_web_only_does_not_fall_back_to_system_renderer(self):
         from wallforge import paths
